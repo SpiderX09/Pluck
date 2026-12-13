@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- **About window,** in the new main menu at the top right: version, license and
+  links to the website and to report an issue.
+
 ### Changed
 
 - **Works on Ubuntu 24.04 LTS.** Pluck now needs libadwaita 1.5 instead of 1.6.

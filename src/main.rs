@@ -101,6 +101,16 @@ fn build_window(app: &adw::Application) {
         .tooltip_text("Search")
         .build();
     let header = adw::HeaderBar::builder().title_widget(&title).build();
+    let main_menu = gio::Menu::new();
+    main_menu.append(Some("About Pluck"), Some("win.about"));
+    header.pack_end(
+        &gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .tooltip_text("Main Menu")
+            .primary(true)
+            .menu_model(&main_menu)
+            .build(),
+    );
     header.pack_end(&search_button);
     let select_button = gtk::ToggleButton::builder()
         .icon_name("selection-mode-symbolic")
@@ -270,6 +280,17 @@ fn build_window(app: &adw::Application) {
         }
     });
     ui.window.add_action(&sort);
+
+    let about = gio::SimpleAction::new("about", None);
+    about.connect_activate({
+        let window = ui.window.downgrade();
+        move |_, _| {
+            if let Some(window) = window.upgrade() {
+                show_about(&window);
+            }
+        }
+    });
+    ui.window.add_action(&about);
 
     ui.list.set_filter_func({
         let ui = Rc::downgrade(&ui);
@@ -1112,4 +1133,19 @@ async fn show_error(ui: &Ui, heading: &str, body: &str) {
         .build();
     dialog.add_response("close", "Close");
     dialog.choose_future(Some(&ui.window)).await;
+}
+
+fn show_about(window: &adw::ApplicationWindow) {
+    adw::AboutDialog::builder()
+        .application_name(APP_NAME)
+        .application_icon(APP_ID)
+        .developer_name("SpiderX09")
+        .version(env!("CARGO_PKG_VERSION"))
+        .comments("Uninstall apps and clean up what they leave behind.")
+        .website("https://github.com/SpiderX09/Pluck")
+        .issue_url("https://github.com/SpiderX09/Pluck/issues")
+        .copyright("© 2026 SpiderX09")
+        .license_type(gtk::License::MitX11)
+        .build()
+        .present(Some(window));
 }
