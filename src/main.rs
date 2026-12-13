@@ -13,9 +13,8 @@ use gtk::{gio, glib};
 
 use scan::{AppEntry, Source};
 
-// Placeholder until the app has a real name.
-const APP_ID: &str = "io.github.uninstaller.Uninstaller";
-const APP_NAME: &str = "Uninstaller";
+const APP_ID: &str = "io.github.SpiderX09.Pluck";
+const APP_NAME: &str = "Pluck";
 
 fn main() -> glib::ExitCode {
     // `--list`: print what the scanner finds, no window. Handy for debugging.

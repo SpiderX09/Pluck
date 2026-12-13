@@ -1,6 +1,6 @@
 //! Remembers what was uninstalled, so it can be reinstalled later.
 //!
-//! Stored as one line per uninstall in ~/.local/share/uninstaller/history.tsv:
+//! Stored as one line per uninstall in ~/.local/share/pluck/history.tsv:
 //! time, source, app name, packages (separated by \x1f), Flatpak scope, Flatpak remote.
 
 use std::fs;
@@ -83,8 +83,7 @@ impl Entry {
 }
 
 fn path() -> PathBuf {
-    // Placeholder folder name until the app has a real name.
-    glib::user_data_dir().join("uninstaller").join("history.tsv")
+    glib::user_data_dir().join("pluck").join("history.tsv")
 }
 
 pub fn add(entry: &Entry) -> std::io::Result<()> {
