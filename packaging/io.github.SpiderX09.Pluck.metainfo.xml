@@ -27,6 +27,28 @@
   <url type="homepage">https://github.com/SpiderX09/Pluck</url>
   <url type="bugtracker">https://github.com/SpiderX09/Pluck/issues</url>
   <url type="vcs-browser">https://github.com/SpiderX09/Pluck</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Every app in one list, whatever installed it</caption>
+      <image>https://raw.githubusercontent.com/SpiderX09/Pluck/main/docs/images/list.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>See exactly what goes before anything is removed</caption>
+      <image>https://raw.githubusercontent.com/SpiderX09/Pluck/main/docs/images/preview.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Removals that would break your system are refused</caption>
+      <image>https://raw.githubusercontent.com/SpiderX09/Pluck/main/docs/images/blocked.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Move the settings and caches apps leave behind to the Trash</caption>
+      <image>https://raw.githubusercontent.com/SpiderX09/Pluck/main/docs/images/cleanup.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Reinstall or restore from the history</caption>
+      <image>https://raw.githubusercontent.com/SpiderX09/Pluck/main/docs/images/history.png</image>
+    </screenshot>
+  </screenshots>
   <branding>
     <color type="primary" scheme_preference="light">#a8eebb</color>
     <color type="primary" scheme_preference="dark">#1f5c3a</color>
