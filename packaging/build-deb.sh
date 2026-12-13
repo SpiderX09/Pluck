@@ -14,6 +14,9 @@ for tool in cargo dpkg-deb dpkg-shlibdeps; do
 done
 
 cd "$PROJECT_DIR"
+# Rust keeps source paths for error messages; keep the builder's home folder out of them.
+CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$CARGO_HOME_DIR=/cargo --remap-path-prefix=$PROJECT_DIR=/pluck"
 cargo build --release --locked
 cargo test --release --locked --quiet
 
