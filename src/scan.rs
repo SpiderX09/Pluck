@@ -30,6 +30,12 @@ impl Source {
             Source::Other => "Unknown source",
         }
     }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        [Source::Apt, Source::Flatpak, Source::Snap, Source::AppImage, Source::Other]
+            .into_iter()
+            .find(|s| s.label() == label)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +51,8 @@ pub struct AppEntry {
     /// For AppImages: the real path of the AppImage file.
     pub appimage: Option<PathBuf>,
     pub size: Option<String>,
+    /// The same size in bytes, for sorting. 0 when unknown.
+    pub size_bytes: u64,
     /// apt marks it Essential or Priority: required. Never offer to remove these.
     pub essential: bool,
     /// Installed for this user only (~/.local), not system-wide. Matters for Flatpak.
@@ -55,6 +63,13 @@ pub struct AppEntry {
 }
 
 const GROUP: &str = "Desktop Entry";
+
+impl AppEntry {
+    fn set_size(&mut self, bytes: u64) {
+        self.size_bytes = bytes;
+        self.size = format_bytes(bytes);
+    }
+}
 
 pub fn scan_apps() -> Vec<AppEntry> {
     let mut apps: Vec<AppEntry> = find_desktop_files()
@@ -94,25 +109,23 @@ pub fn scan_apps() -> Vec<AppEntry> {
                     app.source = Source::Apt;
                     app.package = Some(pkg.clone());
                     if let Some(info) = debs.get(pkg) {
-                        app.size = format_bytes(info.size_kib * 1024);
+                        app.set_size(info.size_kib * 1024);
                         app.essential = info.essential;
                     }
-                } else if let Some(file) = &app.appimage {
+                } else if let Some(file) = app.appimage.clone() {
                     app.source = Source::AppImage;
-                    app.package = Some(appimage::tilde(file));
-                    app.size = format_bytes(fs::metadata(file).map(|m| m.len()).unwrap_or(0));
+                    app.package = Some(appimage::tilde(&file));
+                    app.set_size(fs::metadata(&file).map(|m| m.len()).unwrap_or(0));
                     app.user_install = file.starts_with(glib::home_dir());
                 }
             }
             Source::Flatpak => {
-                if let Some(id) = &app.package {
-                    app.size = flatpaks.get(id).cloned();
-                }
+                let bytes = app.package.as_ref().and_then(|id| flatpaks.get(id)).copied();
+                app.set_size(bytes.unwrap_or(0));
             }
             Source::Snap => {
-                if let Some(name) = &app.package {
-                    app.size = format_bytes(snap_size(name));
-                }
+                let bytes = app.package.as_deref().map(snap_size).unwrap_or(0);
+                app.set_size(bytes);
             }
             Source::Apt | Source::AppImage => {}
         }
@@ -125,6 +138,7 @@ pub fn scan_apps() -> Vec<AppEntry> {
         if launched.contains(&real) {
             continue;
         }
+        let bytes = fs::metadata(&real).map(|m| m.len()).unwrap_or(0);
         apps.push(AppEntry {
             name: file.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
             icon: None,
@@ -132,7 +146,8 @@ pub fn scan_apps() -> Vec<AppEntry> {
             source: Source::AppImage,
             package: Some(appimage::tilde(&real)),
             appimage: Some(real.clone()),
-            size: format_bytes(fs::metadata(&real).map(|m| m.len()).unwrap_or(0)),
+            size: format_bytes(bytes),
+            size_bytes: bytes,
             essential: false,
             user_install: real.starts_with(glib::home_dir()),
             wm_class: None,
@@ -227,6 +242,7 @@ fn read_desktop_file(path: &Path) -> Option<AppEntry> {
         source,
         package,
         size: None,
+        size_bytes: 0,
         essential: false,
         user_install: path.starts_with(glib::user_data_dir()),
         wm_class: kf.string(GROUP, "StartupWMClass").ok().map(|s| s.to_string()),
@@ -328,8 +344,8 @@ pub fn dpkg_status() -> HashMap<String, DebInfo> {
     map
 }
 
-/// Flatpak app ID → installed size as Flatpak prints it (e.g. "1.2 GB").
-fn flatpak_sizes() -> HashMap<String, String> {
+/// Flatpak app ID → installed size in bytes.
+fn flatpak_sizes() -> HashMap<String, u64> {
     let Ok(out) = Command::new("flatpak")
         .args(["list", "--app", "--columns=application,size"])
         .output()
@@ -342,7 +358,40 @@ fn flatpak_sizes() -> HashMap<String, String> {
             let mut cols = line.split('\t');
             let id = cols.next()?.trim();
             let size = cols.next()?.trim();
-            Some((id.to_string(), size.to_string()))
+            Some((id.to_string(), parse_size(size)?))
         })
         .collect()
+}
+
+/// Parses a size the way GLib prints it ("1.2 GB", "705.3 kB", "12 bytes") into bytes.
+fn parse_size(text: &str) -> Option<u64> {
+    // Flatpak may print a no-break space between number and unit.
+    let text = text.replace('\u{a0}', " ");
+    let (number, unit) = text.trim().split_once(' ')?;
+    let number: f64 = number.replace(',', ".").parse().ok()?;
+    let factor = match unit.trim() {
+        "bytes" | "byte" | "B" => 1.0,
+        "kB" | "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        "TB" => 1e12,
+        "KiB" => 1024.0,
+        "MiB" => 1024.0 * 1024.0,
+        "GiB" => 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((number * factor) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_flatpak_sizes() {
+        assert_eq!(parse_size("1.2 GB"), Some(1_200_000_000));
+        assert_eq!(parse_size("705.3\u{a0}kB"), Some(705_300));
+        assert_eq!(parse_size("12 bytes"), Some(12));
+        assert_eq!(parse_size("huge"), None);
+    }
 }

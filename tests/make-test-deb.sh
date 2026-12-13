@@ -1,28 +1,40 @@
 #!/bin/sh
-# Builds a harmless .deb that only installs a launcher, for testing real uninstalls.
+# Builds two harmless .debs for testing real uninstalls:
+#   uninstaller-test-app  installs only a launcher that does nothing, and depends on
+#   uninstaller-test-lib  installs nothing at all.
+# After removing the app, the lib is an "unused package" for the autoremove cleanup.
+#
 #   sh tests/make-test-deb.sh
-#   sudo apt install ./target/uninstaller-test-app_1.0_all.deb
+#   sudo apt install ./target/uninstaller-test-lib_1.0_all.deb ./target/uninstaller-test-app_1.1_all.deb
+#   sudo apt-mark auto uninstaller-test-lib
 # Then uninstall "Uninstaller Test App" with the app.
 set -eu
 
 cd "$(dirname "$0")/.."
-root=target/test-deb
-rm -rf "$root"
-mkdir -p "$root/DEBIAN" "$root/usr/share/applications"
 
-cat > "$root/DEBIAN/control" <<'EOF'
-Package: uninstaller-test-app
-Version: 1.0
-Architecture: all
-Maintainer: Uninstaller test <noreply@example.invalid>
-Installed-Size: 1
-Section: misc
-Priority: optional
-Description: Harmless test package for the uninstaller
- Installs only a launcher that does nothing. Safe to remove.
-EOF
+build() { # name version depends
+    root=target/test-deb-$1
+    rm -rf "$root"
+    mkdir -p "$root/DEBIAN"
+    {
+        echo "Package: $1"
+        echo "Version: $2"
+        echo "Architecture: all"
+        echo "Maintainer: Uninstaller test <noreply@example.invalid>"
+        echo "Installed-Size: 1"
+        echo "Section: misc"
+        echo "Priority: optional"
+        [ -n "$3" ] && echo "Depends: $3"
+        echo "Description: Harmless test package for the uninstaller"
+        echo " Safe to remove. Installs at most a launcher that does nothing."
+    } > "$root/DEBIAN/control"
+}
 
-cat > "$root/usr/share/applications/uninstaller-test-app.desktop" <<'EOF'
+build uninstaller-test-lib 1.0 ""
+build uninstaller-test-app 1.1 "uninstaller-test-lib"
+
+mkdir -p target/test-deb-uninstaller-test-app/usr/share/applications
+cat > target/test-deb-uninstaller-test-app/usr/share/applications/uninstaller-test-app.desktop <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=Uninstaller Test App
@@ -32,6 +44,9 @@ Icon=face-smile
 Terminal=false
 EOF
 
-# Standard permissions whatever the user's umask: dirs 755, files 644.
-chmod -R u=rwX,go=rX "$root"
-dpkg-deb --root-owner-group --build "$root" target/uninstaller-test-app_1.0_all.deb
+for pkg in uninstaller-test-lib_1.0 uninstaller-test-app_1.1; do
+    name=${pkg%_*}
+    # Standard permissions whatever the user's umask: dirs 755, files 644.
+    chmod -R u=rwX,go=rX "target/test-deb-$name"
+    dpkg-deb --root-owner-group --build "target/test-deb-$name" "target/${pkg}_all.deb"
+done

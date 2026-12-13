@@ -27,6 +27,8 @@ pub enum Kind {
     Path(PathBuf),
     /// System settings of an already-removed apt package, removed with `apt purge`.
     AptPurge(String),
+    /// Packages apt installed as dependencies that nothing needs any more ("autoremove").
+    AptAutoremove(Vec<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -46,7 +48,16 @@ impl Leftover {
         match &self.kind {
             Kind::Path(path) => appimage::tilde(path),
             Kind::AptPurge(pkg) => format!("System settings of {pkg}"),
+            Kind::AptAutoremove(pkgs) => format!(
+                "{} unused package{}",
+                pkgs.len(),
+                if pkgs.len() == 1 { "" } else { "s" }
+            ),
         }
+    }
+
+    pub fn needs_password(&self) -> bool {
+        !matches!(self.kind, Kind::Path(_))
     }
 }
 
@@ -150,8 +161,14 @@ pub fn after_uninstall(app: &AppEntry, removed: &[String]) -> Vec<Leftover> {
         for pkg in removed.iter().filter(|p| rc.contains(*p)) {
             found.push(apt_purge(&app.name, pkg));
         }
+        found.extend(autoremove_item(&app.name));
     }
     dedupe(found)
+}
+
+/// Leftovers of several apps uninstalled together, each with what its uninstall removed.
+pub fn after_uninstall_many(apps: &[(AppEntry, Vec<String>)]) -> Vec<Leftover> {
+    dedupe(apps.iter().flat_map(|(app, removed)| after_uninstall(app, removed)).collect())
 }
 
 /// Leftovers of apps removed some time ago.
@@ -189,6 +206,7 @@ pub fn orphans() -> Vec<Leftover> {
         }
     }
 
+    found.extend(autoremove_item("apt"));
     dedupe(found)
 }
 
@@ -209,7 +227,7 @@ fn search_home(app: &str, names: &Names, installed: &HashSet<String>) -> Vec<Lef
         for path in children(&home.join(dir)) {
             let name = file_name(&path).to_lowercase();
             if identity.contains(&name) {
-                found.push(path_leftover(app, path, "Same name as the app's package", true));
+                found.push(path_leftover(app, path, "Same name as the app's package or launcher", true));
             } else if hints.contains(&name) {
                 found.push(path_leftover(
                     app,
@@ -226,7 +244,7 @@ fn search_home(app: &str, names: &Names, installed: &HashSet<String>) -> Vec<Lef
         if let Some(bare) = name.strip_prefix('.')
             && identity.contains(&bare.to_lowercase())
         {
-            found.push(path_leftover(app, path, "Same name as the app's package", true));
+            found.push(path_leftover(app, path, "Same name as the app's package or launcher", true));
         }
     }
     found
@@ -249,6 +267,61 @@ fn apt_purge(app: &str, pkg: &str) -> Leftover {
         reason: "Config files in /etc, removed with “apt purge”. Needs your password".into(),
         suggested: true,
     }
+}
+
+/// The packages `apt autoremove` would remove, as one unchecked item. None if there are
+/// none, or if the list includes anything protected or essential: that happens after a
+/// desktop metapackage is removed, and running autoremove then can break the desktop.
+fn autoremove_item(app: &str) -> Option<Leftover> {
+    let pkgs = apt_simulate(&["autoremove"]).ok()?;
+    if pkgs.is_empty() {
+        return None;
+    }
+    let debs = scan::dpkg_status();
+    if pkgs
+        .iter()
+        .any(|p| remove::is_protected(p) || debs.get(p).is_some_and(|i| i.essential))
+    {
+        return None;
+    }
+    let size = pkgs
+        .iter()
+        .filter_map(|p| debs.get(p))
+        .map(|i| i.size_kib * 1024)
+        .sum();
+    let mut examples = pkgs.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+    if pkgs.len() > 4 {
+        examples.push_str(", …");
+    }
+    Some(Leftover {
+        kind: Kind::AptAutoremove(pkgs),
+        app: app.to_string(),
+        size,
+        reason: format!(
+            "Installed only to support other apps, and nothing needs them now ({examples}). \
+             Removed like “apt autoremove”. Needs your password"
+        ),
+        suggested: false,
+    })
+}
+
+/// Package names an apt-get dry run would remove or purge.
+fn apt_simulate(args: &[&str]) -> Result<Vec<String>, String> {
+    let out = Command::new("apt-get")
+        .arg("-s")
+        .args(args)
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.strip_prefix("Remv ").or_else(|| l.strip_prefix("Purg ")))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .map(|name| name.split(':').next().unwrap_or(name).to_string())
+        .collect())
 }
 
 fn path_leftover(app: &str, path: PathBuf, reason: &str, suggested: bool) -> Leftover {
@@ -308,6 +381,34 @@ pub fn clean(items: &[Leftover]) -> Result<(), Vec<String>> {
                     errors.push(format!("{pkg}: no longer a removed package, skipped"));
                 }
             }
+            Kind::AptAutoremove(pkgs) => {
+                // Only if apt would still remove exactly these.
+                let now = apt_simulate(&["autoremove"]).unwrap_or_default();
+                if sorted(&now) == sorted(pkgs) {
+                    purge.extend(pkgs.iter().cloned());
+                } else {
+                    errors.push(
+                        "Unused packages: the list changed since you looked, so they were kept"
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
+
+    // One apt call for both, so one password prompt. A dry run first must remove exactly
+    // the chosen packages and nothing else.
+    if !purge.is_empty() {
+        let mut args = vec!["purge"];
+        args.extend(purge.iter().map(String::as_str));
+        match apt_simulate(&args) {
+            Ok(plan) if sorted(&plan) == sorted(&purge) => {}
+            _ => {
+                errors.push(
+                    "apt would remove more than you chose, so no packages were removed".into(),
+                );
+                purge.clear();
+            }
         }
     }
 
@@ -330,6 +431,13 @@ pub fn clean(items: &[Leftover]) -> Result<(), Vec<String>> {
     }
 
     if errors.is_empty() { Ok(()) } else { Err(errors) }
+}
+
+fn sorted(list: &[String]) -> Vec<String> {
+    let mut list = list.to_vec();
+    list.sort();
+    list.dedup();
+    list
 }
 
 /// A last check before trashing: directly inside one of the folders we search,
@@ -398,6 +506,7 @@ mod tests {
             package: Some(package.into()),
             appimage: None,
             size: None,
+            size_bytes: 0,
             essential: false,
             user_install: false,
             wm_class: None,

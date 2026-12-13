@@ -13,6 +13,7 @@ use gtk::gio;
 use gtk::prelude::*;
 
 use crate::appimage;
+use crate::history;
 use crate::scan::{self, AppEntry, Source};
 
 /// Packages whose removal breaks booting, logging in or the desktop session,
@@ -40,11 +41,13 @@ pub struct Preview {
     /// the snap name, or for AppImages the full paths of the files moved to the Trash.
     pub packages: Vec<String>,
     pub freed: Option<String>,
+    pub freed_bytes: u64,
     /// Protected packages the removal would take with it. Non-empty means refuse.
     pub blocked: Vec<String>,
     pub warnings: Vec<String>,
 }
 
+#[derive(Clone)]
 pub enum Failure {
     /// The user closed the password prompt.
     Cancelled,
@@ -57,6 +60,7 @@ pub fn preview(app: &AppEntry) -> Result<Preview, String> {
         Source::Flatpak => Ok(Preview {
             packages: vec![package(app)?.to_string()],
             freed: app.size.clone(),
+            freed_bytes: app.size_bytes,
             blocked: Vec::new(),
             warnings: Vec::new(),
         }),
@@ -190,6 +194,7 @@ fn appimage_preview(app: &AppEntry) -> Result<Preview, String> {
     Ok(Preview {
         packages: files.iter().map(|p| p.display().to_string()).collect(),
         freed: app.size.clone(),
+        freed_bytes: app.size_bytes,
         blocked: Vec::new(),
         warnings,
     })
@@ -228,6 +233,7 @@ fn snap_preview(app: &AppEntry) -> Result<Preview, String> {
     Ok(Preview {
         packages: vec![name.to_string()],
         freed: app.size.clone(),
+        freed_bytes: app.size_bytes,
         blocked: if is_protected_snap(name) { vec![name.to_string()] } else { Vec::new() },
         warnings,
     })
@@ -242,7 +248,10 @@ fn is_protected_snap(name: &str) -> bool {
 
 /// The package name or app ID, checked so it can't be mistaken for a command option.
 fn package(app: &AppEntry) -> Result<&str, String> {
-    let name = app.package.as_deref().ok_or("This app has no package name.")?;
+    valid_name(app.package.as_deref().ok_or("This app has no package name.")?)
+}
+
+fn valid_name(name: &str) -> Result<&str, String> {
     let ok = name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
         && name
             .chars()
@@ -254,9 +263,264 @@ fn package(app: &AppEntry) -> Result<&str, String> {
     }
 }
 
+/// Several apps checked together, ready to remove in one go.
+pub struct BatchPlan {
+    /// Each app with its own preview (for display and history).
+    pub items: Vec<(AppEntry, Preview)>,
+    /// Everything apt will remove for all the apt apps together.
+    pub apt_all: Vec<String>,
+    pub freed_bytes: u64,
+    pub warnings: Vec<String>,
+}
+
+/// Previews every app, then all apt apps in one dry run: removing two packages together
+/// can take more than removing each alone. Refuses the whole batch if anything is protected.
+pub fn preview_batch(apps: &[AppEntry]) -> Result<BatchPlan, String> {
+    let mut items = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for app in apps {
+        let p = preview(app).map_err(|e| format!("{}: {e}", app.name))?;
+        if !p.blocked.is_empty() {
+            return Err(format!(
+                "{} can't be uninstalled: removing it would also remove packages your \
+                 system needs ({}). Nothing was removed.",
+                app.name,
+                p.blocked.join(", ")
+            ));
+        }
+        warnings.extend(p.warnings.iter().cloned());
+        items.push((app.clone(), p));
+    }
+
+    let apt_pkgs: Vec<&str> = apps
+        .iter()
+        .filter(|a| a.source == Source::Apt)
+        .map(package)
+        .collect::<Result<_, _>>()?;
+    let mut freed_bytes: u64 = items
+        .iter()
+        .filter(|(a, _)| a.source != Source::Apt)
+        .map(|(_, p)| p.freed_bytes)
+        .sum();
+    let mut apt_all = Vec::new();
+    if !apt_pkgs.is_empty() {
+        let together = apt_preview_many(&apt_pkgs)?;
+        if !together.blocked.is_empty() {
+            return Err(format!(
+                "Removing these apps together would also remove packages your system needs \
+                 ({}). Nothing was removed.",
+                together.blocked.join(", ")
+            ));
+        }
+        warnings.extend(together.warnings);
+        freed_bytes += together.freed_bytes;
+        apt_all = together.packages;
+    }
+    warnings.sort();
+    warnings.dedup();
+    Ok(BatchPlan { items, apt_all, freed_bytes, warnings })
+}
+
+/// Removes everything in the plan: one password prompt for all apt apps, one for all
+/// snaps. Returns each app's result.
+pub fn uninstall_batch(plan: &BatchPlan) -> Vec<(AppEntry, Result<(), Failure>)> {
+    let of = |source: Source| -> Vec<&(AppEntry, Preview)> {
+        plan.items.iter().filter(|(a, _)| a.source == source).collect()
+    };
+    let mut results = Vec::new();
+
+    let apt = of(Source::Apt);
+    if !apt.is_empty() {
+        let result = (|| {
+            let names: Vec<&str> =
+                apt.iter().map(|(a, _)| package(a)).collect::<Result<_, _>>().map_err(Failure::Error)?;
+            let now = apt_preview_many(&names).map_err(Failure::Error)?;
+            if !now.blocked.is_empty() || !same_set(&now.packages, &plan.apt_all) {
+                return Err(Failure::Error(
+                    "The list of packages to remove changed since you confirmed. \
+                     Nothing was removed. Please try again."
+                        .into(),
+                ));
+            }
+            let mut cmd = Command::new("pkexec");
+            cmd.args(["/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "/usr/bin/apt-get", "remove", "-y"])
+                .args(&names);
+            run(&mut cmd, Via::Pkexec)
+        })();
+        results.extend(apt.iter().map(|(a, _)| (a.clone(), result.clone())));
+    }
+
+    let snaps = of(Source::Snap);
+    if !snaps.is_empty() {
+        let result = (|| {
+            let mut names = Vec::new();
+            for (app, _) in &snaps {
+                let p = snap_preview(app).map_err(Failure::Error)?;
+                if !p.blocked.is_empty() {
+                    return Err(Failure::Error(format!("{} is part of the system.", app.name)));
+                }
+                names.push(package(app).map_err(Failure::Error)?.to_string());
+            }
+            let mut cmd = Command::new("pkexec");
+            cmd.args(["/usr/bin/snap", "remove"]).args(&names);
+            run(&mut cmd, Via::Pkexec)
+        })();
+        results.extend(snaps.iter().map(|(a, _)| (a.clone(), result.clone())));
+    }
+
+    for (app, p) in of(Source::Flatpak).into_iter().chain(of(Source::AppImage)) {
+        results.push((app.clone(), uninstall(app, &p.packages)));
+    }
+    results
+}
+
+/// The Flatpak remote an app came from ("flathub"), so it can be reinstalled from there.
+pub fn flatpak_origin(app: &AppEntry) -> Option<String> {
+    if app.source != Source::Flatpak {
+        return None;
+    }
+    let scope = if app.user_install { "--user" } else { "--system" };
+    let out = Command::new("flatpak")
+        .args(["info", "--show-origin", scope, package(app).ok()?])
+        .output()
+        .ok()?;
+    let origin = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !origin.is_empty()).then_some(origin)
+}
+
+/// Installs again what an uninstall removed, or restores AppImage files from the Trash.
+pub fn reinstall(entry: &history::Entry) -> Result<(), Failure> {
+    let names = entry
+        .packages
+        .iter()
+        .map(|p| valid_name(p).map(str::to_string))
+        .collect::<Result<Vec<_>, _>>();
+    match entry.source {
+        Source::Apt => {
+            let names = names.map_err(Failure::Error)?;
+            let missing = not_downloadable(&names);
+            if !missing.is_empty() {
+                return Err(Failure::Error(format!(
+                    "{} can't be downloaded again: no software source offers {}. It was \
+                     probably installed from a .deb file; install that file again instead.",
+                    missing.join(", "),
+                    if missing.len() == 1 { "it" } else { "them" }
+                )));
+            }
+            let mut cmd = Command::new("pkexec");
+            cmd.args(["/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "/usr/bin/apt-get", "install", "-y"])
+                .args(&names);
+            run(&mut cmd, Via::Pkexec)
+        }
+        Source::Snap => {
+            let names = names.map_err(Failure::Error)?;
+            let mut cmd = Command::new("pkexec");
+            cmd.args(["/usr/bin/snap", "install"]).args(&names);
+            run(&mut cmd, Via::Pkexec)
+        }
+        Source::Flatpak => {
+            let names = names.map_err(Failure::Error)?;
+            let scope = if entry.user_install { "--user" } else { "--system" };
+            let mut cmd = Command::new("flatpak");
+            cmd.args(["install", "--noninteractive", "-y", scope]);
+            if let Some(origin) = &entry.origin {
+                cmd.arg(valid_name(origin).map_err(Failure::Error)?);
+            }
+            cmd.args(&names);
+            run(&mut cmd, Via::Plain)
+        }
+        Source::AppImage => restore_from_trash(&entry.packages).map_err(Failure::Error),
+        Source::Other => Err(Failure::Error("Can't reinstall this kind of app.".into())),
+    }
+}
+
+/// Packages apt has no download for ("Candidate: (none)"), e.g. ones installed from a .deb.
+fn not_downloadable(names: &[String]) -> Vec<String> {
+    let Ok(out) = Command::new("apt-cache").arg("policy").args(names).env("LC_ALL", "C").output()
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    names
+        .iter()
+        .filter(|name| {
+            // Each package's block starts with "name:" at the start of a line.
+            let header = format!("{name}:");
+            let block = text
+                .split_inclusive('\n')
+                .skip_while(|l| l.trim_end() != header)
+                .skip(1)
+                .take_while(|l| l.starts_with(' '))
+                .collect::<String>();
+            !block.lines().any(|l| {
+                l.trim().strip_prefix("Candidate:").is_some_and(|c| c.trim() != "(none)")
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Moves files back from the Trash to where they were. Uses the newest Trash copy of each.
+fn restore_from_trash(originals: &[String]) -> Result<(), String> {
+    let trash = gtk::glib::user_data_dir().join("Trash");
+    let infos: Vec<(PathBuf, String, String)> = std::fs::read_dir(trash.join("info"))
+        .map_err(|_| "Your Trash is empty or can't be read.".to_string())?
+        .flatten()
+        .filter_map(|e| {
+            let info = e.path();
+            let text = std::fs::read_to_string(&info).ok()?;
+            let path = text.lines().find_map(|l| l.strip_prefix("Path="))?;
+            let path = gtk::glib::Uri::unescape_string(path, None::<&str>)?.to_string();
+            let date = text
+                .lines()
+                .find_map(|l| l.strip_prefix("DeletionDate="))
+                .unwrap_or("")
+                .to_string();
+            Some((info, path, date))
+        })
+        .collect();
+
+    let mut errors = Vec::new();
+    for original in originals {
+        let target = std::path::Path::new(original);
+        if target.symlink_metadata().is_ok() {
+            errors.push(format!("{}: something is already there", appimage::tilde(target)));
+            continue;
+        }
+        let newest = infos
+            .iter()
+            .filter(|(_, path, _)| path == original)
+            .max_by(|a, b| a.2.cmp(&b.2));
+        let Some((info, _, _)) = newest else {
+            errors.push(format!("{}: not in the Trash any more", appimage::tilde(target)));
+            continue;
+        };
+        let stem = info.file_stem().unwrap_or_default();
+        let stored = trash.join("files").join(stem);
+        let moved = target
+            .parent()
+            .map(std::fs::create_dir_all)
+            .unwrap_or(Ok(()))
+            .and_then(|_| std::fs::rename(&stored, target));
+        match moved {
+            Ok(()) => {
+                let _ = std::fs::remove_file(info);
+            }
+            Err(e) => errors.push(format!("{}: {e}", appimage::tilde(target))),
+        }
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
+}
+
 fn apt_preview(pkg: &str) -> Result<Preview, String> {
+    apt_preview_many(&[pkg])
+}
+
+/// One apt dry run for several packages at once.
+fn apt_preview_many(pkgs: &[&str]) -> Result<Preview, String> {
     let out = Command::new("apt-get")
-        .args(["-s", "remove", pkg])
+        .args(["-s", "remove"])
+        .args(pkgs)
         .env("LC_ALL", "C")
         .output()
         .map_err(|e| format!("Couldn't run apt-get: {e}"))?;
@@ -273,10 +537,10 @@ fn apt_preview(pkg: &str) -> Result<Preview, String> {
         .map(|name| name.split(':').next().unwrap_or(name).to_string())
         .collect();
     if packages.is_empty() {
-        return Err(format!("apt found nothing to remove for {pkg}."));
+        return Err(format!("apt found nothing to remove for {}.", pkgs.join(", ")));
     }
-    // Chosen package first, then the ones it takes along.
-    packages.sort_by_key(|p| (p != pkg, p.clone()));
+    // Chosen packages first, then the ones they take along.
+    packages.sort_by_key(|p| (!pkgs.contains(&p.as_str()), p.clone()));
 
     let debs = scan::dpkg_status();
     let freed_kib: u64 = packages
@@ -302,6 +566,7 @@ fn apt_preview(pkg: &str) -> Result<Preview, String> {
     Ok(Preview {
         packages,
         freed: (freed_kib > 0).then(|| gtk::glib::format_size(freed_kib * 1024).to_string()),
+        freed_bytes: freed_kib * 1024,
         blocked,
         warnings,
     })
@@ -373,6 +638,16 @@ mod tests {
     }
 
     #[test]
+    fn spots_packages_with_no_download() {
+        let missing = not_downloadable(&["v2rayn".into(), "gnome-calculator".into()]);
+        // Only meaningful on a system like the author's; skip elsewhere.
+        if std::path::Path::new("/var/lib/dpkg/info/gnome-calculator.list").exists() {
+            assert!(!missing.contains(&"gnome-calculator".to_string()));
+        }
+        assert!(not_downloadable(&["no-such-package-xyz".into()]).len() == 1);
+    }
+
+    #[test]
     fn protects_system_snaps() {
         assert!(is_protected_snap("snapd"));
         assert!(is_protected_snap("core"));
@@ -398,6 +673,7 @@ mod tests {
             package: Some("--purge".into()),
             appimage: None,
             size: None,
+            size_bytes: 0,
             essential: false,
             user_install: false,
             wm_class: None,

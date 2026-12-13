@@ -1,9 +1,11 @@
 mod appimage;
+mod history;
 mod leftovers;
 mod remove;
 mod scan;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -60,7 +62,27 @@ struct Ui {
     search_entry: gtk::SearchEntry,
     /// Lowercased "name package source" per row, in list order, for search.
     haystacks: RefCell<Vec<String>>,
+    /// The last scan, so the list can be re-sorted without scanning again.
+    apps: RefCell<Vec<AppEntry>>,
+    sort_by_size: Cell<bool>,
+    /// Selection mode, for removing several apps at once.
+    select_button: gtk::ToggleButton,
+    selected: RefCell<HashSet<String>>,
+    action_bar: gtk::ActionBar,
+    selected_label: gtk::Label,
+    batch_button: gtk::Button,
 }
+
+/// Identifies an app across rescans.
+fn app_key(app: &AppEntry) -> String {
+    format!(
+        "{}|{}|{:?}",
+        app.source.label(),
+        app.package.as_deref().unwrap_or(""),
+        app.desktop_file
+    )
+}
+
 
 fn build_window(app: &adw::Application) {
     let title = adw::WindowTitle::new(APP_NAME, "Scanning…");
@@ -70,11 +92,31 @@ fn build_window(app: &adw::Application) {
         .build();
     let header = adw::HeaderBar::builder().title_widget(&title).build();
     header.pack_end(&search_button);
+    let select_button = gtk::ToggleButton::builder()
+        .icon_name("selection-mode-symbolic")
+        .tooltip_text("Select several apps")
+        .build();
+    header.pack_end(&select_button);
+    let sort_menu = gio::Menu::new();
+    sort_menu.append(Some("Sort by Name"), Some("win.sort::name"));
+    sort_menu.append(Some("Sort by Size"), Some("win.sort::size"));
+    header.pack_end(
+        &gtk::MenuButton::builder()
+            .icon_name("view-sort-descending-symbolic")
+            .tooltip_text("Sort")
+            .menu_model(&sort_menu)
+            .build(),
+    );
     let leftovers_button = gtk::Button::builder()
         .icon_name("edit-clear-all-symbolic")
         .tooltip_text("Find leftovers of removed apps")
         .build();
     header.pack_start(&leftovers_button);
+    let history_button = gtk::Button::builder()
+        .icon_name("document-open-recent-symbolic")
+        .tooltip_text("Uninstall history")
+        .build();
+    header.pack_start(&history_button);
 
     let search_entry = gtk::SearchEntry::builder()
         .placeholder_text("Search apps")
@@ -131,9 +173,20 @@ fn build_window(app: &adw::Application) {
     let toasts = adw::ToastOverlay::new();
     toasts.set_child(Some(&stack));
 
+    let selected_label = gtk::Label::new(Some("No apps selected"));
+    let batch_button = gtk::Button::builder()
+        .label("Uninstall…")
+        .css_classes(["destructive-action"])
+        .sensitive(false)
+        .build();
+    let action_bar = gtk::ActionBar::builder().revealed(false).build();
+    action_bar.pack_start(&selected_label);
+    action_bar.pack_end(&batch_button);
+
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
     toolbar.add_top_bar(&search_bar);
+    toolbar.add_bottom_bar(&action_bar);
     toolbar.set_content(Some(&toasts));
 
     let window = adw::ApplicationWindow::builder()
@@ -153,7 +206,60 @@ fn build_window(app: &adw::Application) {
         toasts,
         search_entry,
         haystacks: RefCell::new(Vec::new()),
+        apps: RefCell::new(Vec::new()),
+        sort_by_size: Cell::new(false),
+        select_button,
+        selected: RefCell::new(HashSet::new()),
+        action_bar,
+        selected_label,
+        batch_button,
     });
+
+    ui.select_button.connect_toggled({
+        let ui = Rc::downgrade(&ui);
+        move |button| {
+            let Some(ui) = ui.upgrade() else { return };
+            ui.selected.borrow_mut().clear();
+            ui.action_bar.set_revealed(button.is_active());
+            update_selection(&ui);
+            render(&ui);
+        }
+    });
+    ui.batch_button.connect_clicked({
+        let ui = Rc::downgrade(&ui);
+        move |_| {
+            let Some(ui) = ui.upgrade() else { return };
+            let selected = ui.selected.borrow().clone();
+            let apps: Vec<AppEntry> = ui
+                .apps
+                .borrow()
+                .iter()
+                .filter(|a| selected.contains(&app_key(a)))
+                .cloned()
+                .collect();
+            match apps.len() {
+                0 => {}
+                1 => start_uninstall(&ui, apps[0].clone()),
+                _ => start_batch_uninstall(&ui, apps),
+            }
+        }
+    });
+
+    let sort = gio::SimpleAction::new_stateful(
+        "sort",
+        Some(glib::VariantTy::STRING),
+        &"name".to_variant(),
+    );
+    sort.connect_activate({
+        let ui = Rc::downgrade(&ui);
+        move |action, value| {
+            let (Some(ui), Some(value)) = (ui.upgrade(), value) else { return };
+            action.set_state(value);
+            ui.sort_by_size.set(value.str() == Some("size"));
+            render(&ui);
+        }
+    });
+    ui.window.add_action(&sort);
 
     ui.list.set_filter_func({
         let ui = Rc::downgrade(&ui);
@@ -173,6 +279,11 @@ fn build_window(app: &adw::Application) {
                 apply_filter(&ui);
             }
         }
+    });
+
+    history_button.connect_clicked({
+        let ui = ui.clone();
+        move |_| show_history(&ui)
     });
 
     leftovers_button.connect_clicked({
@@ -212,7 +323,20 @@ fn load_apps(ui: &Rc<Ui>) {
         let apps = gio::spawn_blocking(scan::scan_apps)
             .await
             .unwrap_or_default();
+        *ui.apps.borrow_mut() = apps;
+        render(&ui);
+    });
+}
 
+/// Fills the list from the last scan, in the chosen order.
+fn render(ui: &Rc<Ui>) {
+    let mut apps = ui.apps.borrow().clone();
+    if ui.sort_by_size.get() {
+        // Biggest first; the scan already sorted by name, and this sort keeps that order
+        // for equal sizes.
+        apps.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
+    }
+    {
         ui.title.set_subtitle(&format!("{} apps", apps.len()));
         ui.list.remove_all();
         *ui.haystacks.borrow_mut() = apps
@@ -228,10 +352,10 @@ fn load_apps(ui: &Rc<Ui>) {
             })
             .collect();
         for app in apps {
-            ui.list.append(&make_row(&ui, app));
+            ui.list.append(&make_row(ui, app));
         }
-        apply_filter(&ui);
-    });
+        apply_filter(ui);
+    }
 }
 
 fn apply_filter(ui: &Ui) {
@@ -297,12 +421,238 @@ fn make_row(ui: &Rc<Ui>, app: AppEntry) -> adw::ActionRow {
     if !sensitive {
         row.set_tooltip_text(Some(&tooltip));
     }
+    if ui.select_button.is_active() {
+        // Selection mode: a checkbox instead of the trash button.
+        if sensitive {
+            let key = app_key(&app);
+            let check = gtk::CheckButton::builder()
+                .active(ui.selected.borrow().contains(&key))
+                .valign(gtk::Align::Center)
+                .build();
+            check.connect_toggled({
+                let ui = ui.clone();
+                move |check| {
+                    if check.is_active() {
+                        ui.selected.borrow_mut().insert(key.clone());
+                    } else {
+                        ui.selected.borrow_mut().remove(&key);
+                    }
+                    update_selection(&ui);
+                }
+            });
+            row.add_prefix(&check);
+            row.set_activatable_widget(Some(&check));
+        }
+        return row;
+    }
     button.connect_clicked({
         let ui = ui.clone();
         move |_| start_uninstall(&ui, app.clone())
     });
     row.add_suffix(&button);
     row
+}
+
+fn update_selection(ui: &Ui) {
+    let n = ui.selected.borrow().len();
+    ui.selected_label.set_label(&match n {
+        0 => "No apps selected".to_string(),
+        1 => "1 app selected".to_string(),
+        n => format!("{n} apps selected"),
+    });
+    ui.batch_button.set_sensitive(n > 0);
+}
+
+/// Preview → confirm → remove → history → cleanup, for several apps.
+fn start_batch_uninstall(ui: &Rc<Ui>, apps: Vec<AppEntry>) {
+    let ui = ui.clone();
+    glib::spawn_future_local(async move {
+        ui.list.set_sensitive(false);
+        ui.batch_button.set_sensitive(false);
+        let plan = gio::spawn_blocking(move || remove::preview_batch(&apps))
+            .await
+            .unwrap_or_else(|_| Err("The preview crashed.".into()));
+        ui.list.set_sensitive(true);
+        update_selection(&ui);
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(msg) => {
+                show_error(&ui, "Can't Uninstall These Apps", &msg).await;
+                return;
+            }
+        };
+        if !confirm_batch(&ui, &plan).await {
+            return;
+        }
+
+        let progress = adw::AlertDialog::builder()
+            .heading(format!("Uninstalling {} Apps…", plan.items.len()))
+            .body("Enter your password if asked.")
+            .extra_child(&adw::Spinner::builder().height_request(32).build())
+            .can_close(false)
+            .build();
+        progress.present(Some(&ui.window));
+        let (plan, results, origins) = gio::spawn_blocking(move || {
+            let origins: Vec<Option<String>> =
+                plan.items.iter().map(|(app, _)| remove::flatpak_origin(app)).collect();
+            let results = remove::uninstall_batch(&plan);
+            (plan, results, origins)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            (
+                remove::BatchPlan { items: Vec::new(), apt_all: Vec::new(), freed_bytes: 0, warnings: Vec::new() },
+                Vec::new(),
+                Vec::new(),
+            )
+        });
+        progress.force_close();
+
+        let mut removed = Vec::new();
+        let mut failed = Vec::new();
+        let mut cancelled = false;
+        for (app, result) in results {
+            let index = plan.items.iter().position(|(a, _)| app_key(a) == app_key(&app));
+            let packages = index.map(|i| plan.items[i].1.packages.clone()).unwrap_or_default();
+            match result {
+                Ok(()) => {
+                    let origin = index.and_then(|i| origins.get(i).cloned().flatten());
+                    let entry = history::Entry::new(
+                        app.source,
+                        &app.name,
+                        packages.clone(),
+                        app.user_install,
+                        origin,
+                    );
+                    if let Err(e) = history::add(&entry) {
+                        eprintln!("Couldn't save uninstall history: {e}");
+                    }
+                    removed.push((app, packages));
+                }
+                Err(remove::Failure::Cancelled) => cancelled = true,
+                Err(remove::Failure::Error(msg)) => failed.push(format!("{}: {msg}", app.name)),
+            }
+        }
+
+        ui.select_button.set_active(false);
+        load_apps(&ui);
+        if !removed.is_empty() {
+            let n = removed.len();
+            ui.toasts.add_toast(adw::Toast::new(&format!(
+                "{n} app{} uninstalled",
+                if n == 1 { "" } else { "s" }
+            )));
+        }
+        if cancelled {
+            ui.toasts.add_toast(adw::Toast::new("Some uninstalls were cancelled"));
+        }
+        if !failed.is_empty() {
+            show_error(&ui, "Some Apps Weren't Uninstalled", &failed.join("\n\n")).await;
+        }
+        if removed.is_empty() {
+            return;
+        }
+
+        let found = gio::spawn_blocking(move || leftovers::after_uninstall_many(&removed))
+            .await
+            .unwrap_or_default();
+        if !found.is_empty() {
+            offer_cleanup(
+                &ui,
+                "Clean Up After These Apps?",
+                "The apps you removed left these behind.",
+                found,
+            )
+            .await;
+        }
+    });
+}
+
+/// Shows every app and what goes with it. Returns true if the user chose Uninstall.
+async fn confirm_batch(ui: &Ui, plan: &remove::BatchPlan) -> bool {
+    let mut body = format!(
+        "{} apps will be removed{}.",
+        plan.items.len(),
+        if plan.freed_bytes > 0 {
+            format!(", freeing about {}", glib::format_size(plan.freed_bytes))
+        } else {
+            String::new()
+        }
+    );
+    let has = |source: Source| plan.items.iter().any(|(a, _)| a.source == source);
+    if has(Source::AppImage) {
+        body.push_str(" AppImages go to the Trash.");
+    }
+    if has(Source::Snap) {
+        body.push_str(
+            " Your personal files are kept, except snaps' data in ~/snap, which Snap saves \
+             a copy of first.",
+        );
+    } else {
+        body.push_str(" Your personal files and settings are kept.");
+    }
+    if has(Source::Apt) && has(Source::Snap) {
+        body.push_str(" You'll be asked for your password twice: once for apt, once for snaps.");
+    }
+    for warning in &plan.warnings {
+        body.push_str("\n\n⚠ ");
+        body.push_str(warning);
+    }
+
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    let mut covered: HashSet<String> = HashSet::new();
+    for (app, preview) in &plan.items {
+        let what = match app.source {
+            Source::AppImage => format!(
+                "{} file{} to the Trash",
+                preview.packages.len(),
+                if preview.packages.len() == 1 { "" } else { "s" }
+            ),
+            _ => preview.packages.join(", "),
+        };
+        if app.source == Source::Apt {
+            covered.extend(preview.packages.iter().cloned());
+        }
+        list.append(
+            &adw::ActionRow::builder()
+                .title(&app.name)
+                .subtitle(format!("{} · {what}", app.source.label()))
+                .use_markup(false)
+                .build(),
+        );
+    }
+    // Removing apt apps together can take packages none of them takes alone: show those.
+    let extra: Vec<&String> = plan.apt_all.iter().filter(|p| !covered.contains(*p)).collect();
+    if !extra.is_empty() {
+        list.append(
+            &adw::ActionRow::builder()
+                .title("Also removed by apt")
+                .subtitle(extra.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "))
+                .use_markup(false)
+                .build(),
+        );
+    }
+
+    let dialog = adw::AlertDialog::builder()
+        .heading(format!("Uninstall {} Apps?", plan.items.len()))
+        .body(body)
+        .extra_child(
+            &gtk::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .propagate_natural_height(true)
+                .max_content_height(300)
+                .child(&list)
+                .build(),
+        )
+        .default_response("cancel")
+        .close_response("cancel")
+        .build();
+    dialog.add_responses(&[("cancel", "Cancel"), ("uninstall", "Uninstall All")]);
+    dialog.set_response_appearance("uninstall", adw::ResponseAppearance::Destructive);
+    dialog.choose_future(Some(&ui.window)).await == "uninstall"
 }
 
 /// Preview → confirm → remove → refresh.
@@ -353,17 +703,33 @@ fn start_uninstall(ui: &Rc<Ui>, app: AppEntry) {
             .build();
         progress.present(Some(&ui.window));
 
-        let result = gio::spawn_blocking({
+        let (result, origin) = gio::spawn_blocking({
             let app = app.clone();
             let expected = preview.packages.clone();
-            move || remove::uninstall(&app, &expected)
+            move || {
+                // Ask before removing: afterwards Flatpak no longer knows where it came from.
+                let origin = remove::flatpak_origin(&app);
+                (remove::uninstall(&app, &expected), origin)
+            }
         })
         .await
-        .unwrap_or_else(|_| Err(remove::Failure::Error("The uninstall crashed.".into())));
+        .unwrap_or_else(|_| {
+            (Err(remove::Failure::Error("The uninstall crashed.".into())), None)
+        });
         progress.force_close();
 
         match result {
             Ok(()) => {
+                let entry = history::Entry::new(
+                    app.source,
+                    &app.name,
+                    preview.packages.clone(),
+                    app.user_install,
+                    origin,
+                );
+                if let Err(e) = history::add(&entry) {
+                    eprintln!("Couldn't save uninstall history: {e}");
+                }
                 let done = match app.source {
                     Source::AppImage => format!("{} was moved to the Trash", app.name),
                     _ => format!("{} was uninstalled", app.name),
@@ -484,14 +850,143 @@ async fn confirm(ui: &Ui, app: &AppEntry, preview: &remove::Preview) -> bool {
     dialog.choose_future(Some(&ui.window)).await == "uninstall"
 }
 
+/// Lists past uninstalls, each with a button to get the app back.
+fn show_history(ui: &Rc<Ui>) {
+    let entries = history::load();
+    let dialog = adw::Dialog::builder()
+        .title("Uninstall History")
+        .content_width(560)
+        .content_height(520)
+        .build();
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&adw::HeaderBar::new());
+
+    if entries.is_empty() {
+        toolbar.set_content(Some(
+            &adw::StatusPage::builder()
+                .icon_name("document-open-recent-symbolic")
+                .title("Nothing Uninstalled Yet")
+                .description("Apps you uninstall here are listed so you can get them back.")
+                .build(),
+        ));
+    } else {
+        let list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .valign(gtk::Align::Start)
+            .css_classes(["boxed-list"])
+            .build();
+        for entry in entries {
+            let what = match entry.source {
+                Source::AppImage => appimage::tilde(std::path::Path::new(&entry.packages[0])),
+                _ if entry.packages.len() > 3 => format!(
+                    "{} and {} more",
+                    entry.packages[..2].join(", "),
+                    entry.packages.len() - 2
+                ),
+                _ => entry.packages.join(", "),
+            };
+            let row = adw::ActionRow::builder()
+                .title(&entry.name)
+                .subtitle(format!("{} · {what} · {}", entry.source.label(), entry.when()))
+                .use_markup(false)
+                .build();
+            let button = gtk::Button::builder()
+                .label(if entry.source == Source::AppImage { "Restore" } else { "Reinstall" })
+                .valign(gtk::Align::Center)
+                .build();
+            button.connect_clicked({
+                let ui = ui.clone();
+                let dialog = dialog.clone();
+                move |_| reinstall(&ui, &dialog, entry.clone())
+            });
+            row.add_suffix(&button);
+            list.append(&row);
+        }
+        toolbar.set_content(Some(
+            &gtk::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .child(
+                    &adw::Clamp::builder()
+                        .margin_top(12)
+                        .margin_bottom(12)
+                        .margin_start(12)
+                        .margin_end(12)
+                        .child(&list)
+                        .build(),
+                )
+                .build(),
+        ));
+    }
+    dialog.set_child(Some(&toolbar));
+    dialog.present(Some(&ui.window));
+}
+
+fn reinstall(ui: &Rc<Ui>, history_dialog: &adw::Dialog, entry: history::Entry) {
+    let ui = ui.clone();
+    let history_dialog = history_dialog.clone();
+    glib::spawn_future_local(async move {
+        let restoring = entry.source == Source::AppImage;
+        let progress = adw::AlertDialog::builder()
+            .heading(format!(
+                "{} {}…",
+                if restoring { "Restoring" } else { "Reinstalling" },
+                entry.name
+            ))
+            .body(if restoring {
+                "Moving its files back from the Trash."
+            } else {
+                "Downloading and installing. Enter your password if asked."
+            })
+            .extra_child(&adw::Spinner::builder().height_request(32).build())
+            .can_close(false)
+            .build();
+        progress.present(Some(&history_dialog));
+
+        let result = gio::spawn_blocking({
+            let entry = entry.clone();
+            move || remove::reinstall(&entry)
+        })
+        .await
+        .unwrap_or_else(|_| Err(remove::Failure::Error("The reinstall crashed.".into())));
+        progress.force_close();
+
+        match result {
+            Ok(()) => {
+                if let Err(e) = history::remove(&entry) {
+                    eprintln!("Couldn't update uninstall history: {e}");
+                }
+                history_dialog.close();
+                ui.toasts.add_toast(adw::Toast::new(&format!("{} is back", entry.name)));
+                load_apps(&ui);
+                if entry.source == Source::Snap {
+                    show_error(
+                        &ui,
+                        &format!("{} Was Reinstalled", entry.name),
+                        "Its old settings and data aren't back yet. Snap saved a copy when it \
+                         was removed: run “snap saved” in a terminal to find it, then \
+                         “sudo snap restore” with its set number.",
+                    )
+                    .await;
+                }
+            }
+            Err(remove::Failure::Cancelled) => {
+                ui.toasts.add_toast(adw::Toast::new("Reinstall cancelled"));
+            }
+            Err(remove::Failure::Error(msg)) => {
+                show_error(&ui, &format!("Couldn't Reinstall {}", entry.name), &msg).await;
+            }
+        }
+    });
+}
+
 /// Lets the user pick leftovers to clean up, then cleans the chosen ones.
 async fn offer_cleanup(ui: &Ui, heading: &str, intro: &str, items: Vec<leftovers::Leftover>) {
     let suggested: u64 = items.iter().filter(|i| i.suggested).map(|i| i.size).sum();
     let mut body = format!(
         "{intro} Checked items will be moved to the Trash, so you can still restore them."
     );
-    if items.iter().any(|i| matches!(i.kind, leftovers::Kind::AptPurge(_))) {
-        body.push_str(" System settings are removed with “apt purge” and need your password.");
+    if items.iter().any(|i| i.needs_password()) {
+        body.push_str(" Package items are removed with apt and need your password.");
     }
     if items.iter().any(|i| !i.suggested) {
         body.push_str(
@@ -577,7 +1072,7 @@ async fn offer_cleanup(ui: &Ui, heading: &str, intro: &str, items: Vec<leftovers
         .extra_child(&adw::Spinner::builder().height_request(32).build())
         .can_close(false)
         .build();
-    if chosen.iter().any(|i| matches!(i.kind, leftovers::Kind::AptPurge(_))) {
+    if chosen.iter().any(|i| i.needs_password()) {
         progress.set_body("Enter your password if asked.");
     }
     progress.present(Some(&ui.window));
