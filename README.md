@@ -35,7 +35,8 @@ Pluck is built so that it can't.
   settings of removed apt packages can't go to the Trash: apt deletes those, so the
   cleanup list names them separately and you can uncheck them.
 - **Your password is asked only when needed.** Pluck runs as you. Only changes to
-  apt packages and snaps ask for your password, through the system's usual prompt.
+  apt packages, snaps and system-wide Flatpaks ask for your password, through the
+  system's usual prompt.
 
 <p align="center">
   <img src="docs/images/preview.png" width="420" alt="Uninstall Calculator? The dialog lists the package gnome-calculator and the 3.5 MB it frees">
@@ -47,14 +48,16 @@ Pluck is built so that it can't.
 - **Every kind of app in one list:** apt packages, snaps, Flatpaks (per-user and
   system) and AppImages, wherever they are: `~/Applications`, `~/Downloads`, `/opt`
   and other usual places.
-- **Search and sort** by name or by size, biggest first.
+- **Search and sort** by name or by size, biggest first. Pluck remembers your choice.
 - **Leftover cleanup.** After an uninstall, Pluck offers to move the app's settings and
   caches to the Trash. It only suggests folders whose name matches the app exactly, and
   never folders that other apps share. The leftovers button finds what earlier
   uninstalls left behind, including settings of removed apt packages and data of
   removed Flatpaks and snaps.
-- **Unused packages.** When apt has packages nothing needs any more, Pluck offers to
-  remove them too. That option starts unchecked.
+- **Free up space.** Pluck also finds what piles up without you noticing: packages apt
+  no longer needs, the old versions Snap keeps after every update, and Flatpak runtimes
+  no app uses any more. These often add up to several gigabytes. They start unchecked,
+  and each is checked again right before removal: anything that changed is kept.
 - **Remove several apps at once.** Pick them, review one combined preview, and enter
   your password at most once for apt apps and once for snaps.
 - **History.** Every uninstall is recorded. Reinstall apt, Snap and Flatpak apps from
@@ -65,10 +68,16 @@ Pluck is built so that it can't.
   <img src="docs/images/history.png" width="420" alt="Uninstall History with two AppImages, each with a Restore button">
 </p>
 
+<p align="center">
+  <img src="docs/images/space.png" width="420" alt="Leftovers of Removed Apps: an old Flatpak data folder, 4 old snap versions using 1.0 GB and 3 unused Flatpak runtimes using 1.6 GB">
+</p>
+
 ## Good to know
 
 - **Snaps:** removing a snap also deletes its data in `~/snap`. Snap saves a copy
   first; `snap saved` lists the copies and `snap restore` brings one back.
+- **Old snap versions:** once removed, `snap revert` can't go back to them. The versions
+  you use are never touched.
 - **Apps installed from a .deb file** can't be reinstalled from the history, because
   no software source offers them. Pluck tells you so; install the .deb file again.
 
@@ -123,8 +132,9 @@ risking an app you use. The script explains how to install them.
 ## Privacy
 
 Pluck has no accounts or tracking, and makes no network connections of its own;
-reinstalling from the history downloads through apt, Snap or Flatpak as usual. Its only
-file is the history, in `~/.local/share/pluck/history.tsv`.
+reinstalling from the history downloads through apt, Snap or Flatpak as usual. It keeps
+two small files: the history, in `~/.local/share/pluck/history.tsv`, and your sort choice,
+in `~/.config/pluck/settings.ini`.
 
 ## License
 

@@ -3,6 +3,7 @@ mod history;
 mod leftovers;
 mod remove;
 mod scan;
+mod settings;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -227,7 +228,7 @@ fn build_window(app: &adw::Application) {
         search_entry,
         haystacks: RefCell::new(Vec::new()),
         apps: RefCell::new(Vec::new()),
-        sort_by_size: Cell::new(false),
+        sort_by_size: Cell::new(settings::sort_by_size()),
         select_button,
         selected: RefCell::new(HashSet::new()),
         action_bar,
@@ -268,7 +269,7 @@ fn build_window(app: &adw::Application) {
     let sort = gio::SimpleAction::new_stateful(
         "sort",
         Some(glib::VariantTy::STRING),
-        &"name".to_variant(),
+        &(if settings::sort_by_size() { "size" } else { "name" }).to_variant(),
     );
     sort.connect_activate({
         let ui = Rc::downgrade(&ui);
@@ -276,6 +277,7 @@ fn build_window(app: &adw::Application) {
             let (Some(ui), Some(value)) = (ui.upgrade(), value) else { return };
             action.set_state(value);
             ui.sort_by_size.set(value.str() == Some("size"));
+            settings::set_sort_by_size(ui.sort_by_size.get());
             render(&ui);
         }
     });

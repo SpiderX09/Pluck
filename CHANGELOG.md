@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-13)
 
 ### Added
 
@@ -11,7 +11,12 @@
   more are listed too, and removed like `flatpak uninstall --unused`. They are also
   offered right after uninstalling a Flatpak app.
 
-Both start unchecked, and are removed only if the list is still exactly what you saw.
+Both start unchecked, and each is checked again right before removal: anything that
+changed is kept.
+
+### Changed
+
+- **The sort choice is remembered** between launches.
 
 ### Fixed
 
