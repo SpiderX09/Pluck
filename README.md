@@ -69,7 +69,6 @@ Pluck is built so that it can't.
   first; `snap saved` lists the copies and `snap restore` brings one back.
 - **Apps installed from a .deb file** can't be reinstalled from the history, because
   no software source offers them. Pluck tells you so; install the .deb file again.
-- **Flatpak support hasn't been tested yet** on a real system. Reports are welcome.
 
 ## Install
 

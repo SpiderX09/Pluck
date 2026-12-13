@@ -12,6 +12,8 @@
 - **Works on Ubuntu 24.04 LTS.** Pluck now needs libadwaita 1.5 instead of 1.6.
 - **Tested automatically** on Ubuntu 24.04, Ubuntu 26.04 and Debian 13 on every
   change: built, packaged, installed and run.
+- **Flatpak support tested on a real system:** uninstalling, cleaning up the app's
+  data and reinstalling from the history all work.
 
 ## 0.1.0 (2026-12-13)
 
