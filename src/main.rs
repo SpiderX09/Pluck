@@ -16,6 +16,17 @@ use scan::{AppEntry, Source};
 const APP_ID: &str = "io.github.SpiderX09.Pluck";
 const APP_NAME: &str = "Pluck";
 
+/// A running spinner. GTK's own, because adw::Spinner needs libadwaita 1.6 and
+/// Ubuntu 24.04 LTS has 1.5.
+fn spinner(size: i32) -> gtk::Spinner {
+    gtk::Spinner::builder()
+        .spinning(true)
+        .width_request(size)
+        .height_request(size)
+        .halign(gtk::Align::Center)
+        .build()
+}
+
 fn main() -> glib::ExitCode {
     // `--list`: print what the scanner finds, no window. Handy for debugging.
     if std::env::args().any(|a| a == "--list") {
@@ -156,7 +167,7 @@ fn build_window(app: &adw::Application) {
         .build();
     let loading = adw::StatusPage::builder()
         .title("Scanning installed apps…")
-        .child(&adw::Spinner::new())
+        .child(&spinner(48))
         .build();
     let no_results = adw::StatusPage::builder()
         .icon_name("system-search-symbolic")
@@ -487,7 +498,7 @@ fn start_batch_uninstall(ui: &Rc<Ui>, apps: Vec<AppEntry>) {
         let progress = adw::AlertDialog::builder()
             .heading(format!("Uninstalling {} Apps…", plan.items.len()))
             .body("Enter your password if asked.")
-            .extra_child(&adw::Spinner::builder().height_request(32).build())
+            .extra_child(&spinner(32))
             .can_close(false)
             .build();
         progress.present(Some(&ui.window));
@@ -697,7 +708,7 @@ fn start_uninstall(ui: &Rc<Ui>, app: AppEntry) {
         let progress = adw::AlertDialog::builder()
             .heading(format!("Uninstalling {}…", app.name))
             .body("Enter your password if asked.")
-            .extra_child(&adw::Spinner::builder().height_request(32).build())
+            .extra_child(&spinner(32))
             .can_close(false)
             .build();
         progress.present(Some(&ui.window));
@@ -936,7 +947,7 @@ fn reinstall(ui: &Rc<Ui>, history_dialog: &adw::Dialog, entry: history::Entry) {
             } else {
                 "Downloading and installing. Enter your password if asked."
             })
-            .extra_child(&adw::Spinner::builder().height_request(32).build())
+            .extra_child(&spinner(32))
             .can_close(false)
             .build();
         progress.present(Some(&history_dialog));
@@ -1068,7 +1079,7 @@ async fn offer_cleanup(ui: &Ui, heading: &str, intro: &str, items: Vec<leftovers
 
     let progress = adw::AlertDialog::builder()
         .heading("Cleaning Up…")
-        .extra_child(&adw::Spinner::builder().height_request(32).build())
+        .extra_child(&spinner(32))
         .can_close(false)
         .build();
     if chosen.iter().any(|i| i.needs_password()) {

@@ -1,0 +1,43 @@
+name: Release
+# Push a tag such as v0.2.0 to test, build and publish that version.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+permissions:
+  contents: read
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+  release:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb
+          path: dist
+      - name: Check that the tag matches the version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          test "v$version" = "$GITHUB_REF_NAME"
+          grep -q "<release version=\"$version\"" packaging/io.github.SpiderX09.Pluck.metainfo.xml
+          ls "dist/pluck_${version}_amd64.deb"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="## $version " 'index($0, v) == 1 {on=1; next} /^## / {on=0} on' \
+            CHANGELOG.md > notes.md
+          test -s notes.md
+          {
+            printf '\n### SHA-256\n\n'
+            for file in dist/*.deb; do
+              printf -- '- `%s`: `%s`\n' "$(basename "$file")" "$(sha256sum "$file" | cut -d" " -f1)"
+            done
+          } >> notes.md
+          gh release create "$GITHUB_REF_NAME" dist/*.deb --verify-tag \
+            --title "Pluck $version" --notes-file notes.md
