@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and help
+    url: https://github.com/SpiderX09/Pluck/discussions
+    about: Ask how something works, or share what you think.
+  - name: Report a security problem privately
+    url: https://github.com/SpiderX09/Pluck/security/advisories/new
+    about: For problems someone could misuse, such as running commands as root. Please don't open a public issue for these.

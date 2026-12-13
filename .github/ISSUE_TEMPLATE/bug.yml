@@ -1,0 +1,61 @@
+name: Something is not working
+description: A bug, a crash, or something Pluck removed or offered that it shouldn't have
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting this.
+
+        **This report is public.** Leave out anything private, such as your real name, or apps and folder names you don't want linked to your account. You can write "a chat app" instead of its name.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What kind of problem is it?
+      options:
+        - Pluck removed something, or offered to, that it shouldn't have
+        - An uninstall failed or did something unexpected
+        - An app is missing from the list, or shown wrong
+        - A leftover was missed
+        - Pluck doesn't open, or closes by itself
+        - Something looks wrong or is hard to understand
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we make it happen?
+      description: The steps, if you know them.
+      placeholder: |
+        1. Click the trash button next to …
+        2. …
+  - type: textarea
+    id: version
+    attributes:
+      label: Version and system
+      description: Run `pluck --version` in a terminal and paste what it prints. Also say how you installed Pluck, such as "the .deb from the release page" or "built from source".
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: list
+    attributes:
+      label: What Pluck sees (optional)
+      description: |
+        For a problem with one app, run `pluck --list` and copy only that app's line. For leftovers, `pluck --leftovers` and the lines about the problem. **These show names of apps and folders on your computer**: copy only what you need.
+      render: text
+  - type: checkboxes
+    id: private
+    attributes:
+      label: Before you send
+      options:
+        - label: I checked that this report holds nothing I want to keep private.
+          required: true

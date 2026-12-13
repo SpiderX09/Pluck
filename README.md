@@ -121,13 +121,21 @@ bash packaging/build-deb.sh
 ```
 
 `pluck --list` prints the apps Pluck finds, and `pluck --leftovers` prints the
-leftovers it finds. Neither changes anything.
+leftovers it finds. Neither changes anything. `pluck --version` prints the version and
+your system, for bug reports.
 
 ### Testing real uninstalls
 
 `tests/make-test-deb.sh` builds two harmless packages that install nothing but a
 launcher, so you can try a real apt uninstall and the unused-package cleanup without
 risking an app you use. The script explains how to install them.
+
+## Help and feedback
+
+- **Something wrong?** [Report a problem](https://github.com/SpiderX09/Pluck/issues/new/choose).
+- **Questions or ideas?** Ask in [Discussions](https://github.com/SpiderX09/Pluck/discussions).
+- **Security problem?** Please [report it privately](SECURITY.md).
+- **Want to help?** See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Privacy
 

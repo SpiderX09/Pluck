@@ -1,0 +1,16 @@
+name: Idea
+description: Suggest an improvement
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would make Pluck better for you?
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Your system (optional)
+      placeholder: Ubuntu 24.04, Fedora 43, …

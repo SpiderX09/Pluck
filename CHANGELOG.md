@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`pluck --version`** prints the version, your system and the GTK and libadwaita
+  versions, for bug reports.
+
 ## 0.3.0 (2026-12-13)
 
 ### Added

@@ -41,6 +41,7 @@ jobs:
       - name: Install the .deb and run it
         run: |
           DEBIAN_FRONTEND=noninteractive apt-get install -y ./dist/pluck_*.deb
+          pluck --version
           pluck --list
           pluck --list | grep -q '^apt *Pluck '
           pluck --leftovers

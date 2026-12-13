@@ -29,6 +29,41 @@ fn spinner(size: i32) -> gtk::Spinner {
 }
 
 fn main() -> glib::ExitCode {
+    // `--version`: what a bug report needs, in one line each.
+    if std::env::args().any(|a| a == "--version") {
+        let system = std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+                    .map(|v| v.trim_matches('"').to_string())
+            })
+            .unwrap_or_else(|| "unknown system".into());
+        println!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"));
+        println!("System: {system}");
+        // Straight from the libraries: the safe wrappers want a display first, and this
+        // should work in a terminal without one.
+        // SAFETY: these C functions only return constants compiled into the library.
+        let (adw_version, gtk_version) = unsafe {
+            (
+                (
+                    adw::ffi::adw_get_major_version(),
+                    adw::ffi::adw_get_minor_version(),
+                    adw::ffi::adw_get_micro_version(),
+                ),
+                (
+                    gtk::ffi::gtk_get_major_version(),
+                    gtk::ffi::gtk_get_minor_version(),
+                    gtk::ffi::gtk_get_micro_version(),
+                ),
+            )
+        };
+        println!(
+            "GTK {}.{}.{}, libadwaita {}.{}.{}",
+            gtk_version.0, gtk_version.1, gtk_version.2, adw_version.0, adw_version.1, adw_version.2,
+        );
+        return glib::ExitCode::SUCCESS;
+    }
     // `--list`: print what the scanner finds, no window. Handy for debugging.
     if std::env::args().any(|a| a == "--list") {
         for a in scan::scan_apps() {
