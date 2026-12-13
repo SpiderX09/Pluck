@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Old snap versions.** Snap keeps the version before each update, often over a
+  gigabyte in all. The leftovers window lists them with their size and removes them
+  with one password prompt. The versions you use are never touched.
+- **Unused Flatpak runtimes.** Shared parts that no installed Flatpak app needs any
+  more are listed too, and removed like `flatpak uninstall --unused`. They are also
+  offered right after uninstalling a Flatpak app.
+
+Both start unchecked, and are removed only if the list is still exactly what you saw.
+
+### Fixed
+
+- **Data of an installed snap could be offered as a leftover.** Reading the list of
+  installed snaps sometimes dropped one at random, so its folder in `~/snap` looked
+  orphaned and was offered, checked, for the Trash.
+
 ## 0.2.0 (2026-12-13)
 
 ### Added

@@ -11,7 +11,8 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 use gtk::gio;
 use gtk::glib;
@@ -29,6 +30,11 @@ pub enum Kind {
     AptPurge(String),
     /// Packages apt installed as dependencies that nothing needs any more ("autoremove").
     AptAutoremove(Vec<String>),
+    /// Old versions Snap keeps after updates ("disabled" revisions): (snap, revision).
+    SnapRevisions(Vec<(String, String)>),
+    /// Runtimes no installed Flatpak app needs, as "id/branch", in the user's own
+    /// installation (`user`) or the system one.
+    FlatpakUnused { user: bool, refs: Vec<String> },
 }
 
 #[derive(Debug, Clone)]
@@ -48,17 +54,27 @@ impl Leftover {
         match &self.kind {
             Kind::Path(path) => appimage::tilde(path),
             Kind::AptPurge(pkg) => format!("System settings of {pkg}"),
-            Kind::AptAutoremove(pkgs) => format!(
-                "{} unused package{}",
-                pkgs.len(),
-                if pkgs.len() == 1 { "" } else { "s" }
-            ),
+            Kind::AptAutoremove(pkgs) => count(pkgs.len(), "unused package"),
+            Kind::SnapRevisions(revs) => count(revs.len(), "old snap version"),
+            Kind::FlatpakUnused { user, refs } => {
+                let title = count(refs.len(), "unused Flatpak runtime");
+                if *user { title } else { format!("{title} (for all users)") }
+            }
         }
     }
 
     pub fn needs_password(&self) -> bool {
+        !matches!(self.kind, Kind::Path(_) | Kind::FlatpakUnused { user: true, .. })
+    }
+
+    /// Removed for good rather than moved to the Trash.
+    pub fn is_permanent(&self) -> bool {
         !matches!(self.kind, Kind::Path(_))
     }
+}
+
+fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 /// Folder names apps share, or that hold the user's own things. Never offered.
@@ -155,6 +171,7 @@ pub fn after_uninstall(app: &AppEntry, removed: &[String]) -> Vec<Leftover> {
         && let Some(id) = &app.package
     {
         found.extend(flatpak_data(&app.name, id));
+        found.extend(flatpak_unused_item(&app.name, app.user_install));
     }
     if app.source == Source::Apt {
         let rc = removed_with_config();
@@ -195,9 +212,7 @@ pub fn orphans() -> Vec<Leftover> {
     }
 
     // Snap data with no matching installed snap. Skipped if snap can't be asked.
-    let snaps = command_lines("snap", &["list"])
-        .map(|lines| lines.iter().skip(1).filter_map(|l| l.split_whitespace().next().map(String::from)).collect::<HashSet<_>>());
-    if let Some(snaps) = snaps {
+    if let Some(snaps) = installed_snaps() {
         for path in children(&glib::home_dir().join("snap")) {
             let name = file_name(&path);
             if !snaps.contains(&name) {
@@ -207,6 +222,9 @@ pub fn orphans() -> Vec<Leftover> {
     }
 
     found.extend(autoremove_item("apt"));
+    found.extend(snap_revisions_item("snap"));
+    found.extend(flatpak_unused_item("flatpak", true));
+    found.extend(flatpak_unused_item("flatpak", false));
     dedupe(found)
 }
 
@@ -305,6 +323,172 @@ fn autoremove_item(app: &str) -> Option<Leftover> {
     })
 }
 
+/// Names of installed snaps, or None if snap can't be asked.
+fn installed_snaps() -> Option<HashSet<String>> {
+    let out = Command::new("snap").arg("list").env("LC_ALL", "C").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_snap_names(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The first column of `snap list`, without its header row. Kept in order until the
+/// header is gone: an earlier version skipped "the first line" of an unordered set,
+/// which dropped a random installed snap and offered its data as a leftover.
+fn parse_snap_names(text: &str) -> Option<HashSet<String>> {
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    match lines.next() {
+        Some(header) if header.split_whitespace().next() == Some("Name") => {}
+        // Not the format we know: skip the check, so no snap data looks orphaned.
+        _ => return None,
+    }
+    Some(lines.filter_map(|l| l.split_whitespace().next().map(String::from)).collect())
+}
+
+/// Old versions of snaps, which Snap keeps so it can go back after an update.
+fn old_snap_revisions() -> Vec<(String, String)> {
+    let Some(out) = Command::new("snap")
+        .args(["list", "--all"])
+        .env("LC_ALL", "C")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+    else {
+        return Vec::new();
+    };
+    parse_snap_list(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// (name, revision) of every "disabled" row of `snap list --all`.
+fn parse_snap_list(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (name, rev, notes) = (fields.first()?, fields.get(2)?, fields.last()?);
+            let disabled = fields.len() >= 6 && notes.split(',').any(|n| n == "disabled");
+            let name_ok = !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+            let rev_ok = !rev.is_empty() && rev.chars().all(|c| c.is_ascii_digit());
+            (disabled && name_ok && rev_ok).then(|| (name.to_string(), rev.to_string()))
+        })
+        .collect()
+}
+
+fn snap_revisions_item(app: &str) -> Option<Leftover> {
+    let revs = old_snap_revisions();
+    if revs.is_empty() {
+        return None;
+    }
+    let size = revs
+        .iter()
+        .filter_map(|(name, rev)| fs::metadata(format!("/var/lib/snapd/snaps/{name}_{rev}.snap")).ok())
+        .map(|m| m.len())
+        .sum();
+    let mut names: Vec<&str> = revs.iter().map(|(n, _)| n.as_str()).collect();
+    names.dedup();
+    Some(Leftover {
+        kind: Kind::SnapRevisions(revs.clone()),
+        app: app.to_string(),
+        size,
+        reason: format!(
+            "Copies Snap keeps of the versions before the last update ({}). The versions \
+             you use stay; you just can't go back with “snap revert”. Needs your password",
+            examples(&names)
+        ),
+        suggested: false,
+    })
+}
+
+/// Runtimes Flatpak itself says no installed app uses, as "id/branch". Flatpak has no
+/// dry run for this, so this asks it to uninstall them and answers "no" at its prompt.
+fn flatpak_unused(user: bool) -> Vec<String> {
+    let Ok(mut child) = Command::new("flatpak")
+        .args(["uninstall", "--unused", if user { "--user" } else { "--system" }])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"n\n");
+    }
+    let Ok(out) = child.wait_with_output() else { return Vec::new() };
+    parse_flatpak_unused(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Rows like " 1.\t   \torg.gnome.Platform\t51\tr" from Flatpak's list of changes.
+/// Only trusted when Flatpak went on to ask for confirmation.
+fn parse_flatpak_unused(text: &str) -> Vec<String> {
+    if !text.contains("Proceed with these changes") {
+        return Vec::new();
+    }
+    text.lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> =
+                line.split('\t').map(str::trim).filter(|f| !f.is_empty()).collect();
+            let number = fields.first()?.strip_suffix('.')?;
+            if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let (id, branch) = (fields.get(1)?, fields.get(2)?);
+            let ok = |s: &str| {
+                !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+            };
+            (ok(id) && ok(branch)).then(|| format!("{id}/{branch}"))
+        })
+        .collect()
+}
+
+fn flatpak_unused_item(app: &str, user: bool) -> Option<Leftover> {
+    let refs = flatpak_unused(user);
+    if refs.is_empty() {
+        return None;
+    }
+    // Sizes by "id/branch", from refs like "org.gnome.Platform/x86_64/51".
+    let mut sizes = std::collections::HashMap::new();
+    for line in command_lines(
+        "flatpak",
+        &["list", "--runtime", if user { "--user" } else { "--system" }, "--columns=ref,size"],
+    )
+    .unwrap_or_default()
+    {
+        let mut cols = line.splitn(2, '\t');
+        let (Some(r), Some(size)) = (cols.next(), cols.next()) else { continue };
+        let parts: Vec<&str> = r.split('/').collect();
+        if let [id, _arch, branch] = parts[..] {
+            sizes.insert(format!("{id}/{branch}"), scan::parse_size(size).unwrap_or(0));
+        }
+    }
+    let size = refs.iter().filter_map(|r| sizes.get(r)).sum();
+    let mut ids: Vec<&str> = refs.iter().map(|r| r.split('/').next().unwrap_or(r)).collect();
+    ids.dedup();
+    Some(Leftover {
+        kind: Kind::FlatpakUnused { user, refs: refs.clone() },
+        app: app.to_string(),
+        size,
+        reason: format!(
+            "Shared parts Flatpak apps run on, which no installed app needs now ({}). \
+             Removed like “flatpak uninstall --unused”{}",
+            examples(&ids),
+            if user { "" } else { ". Needs your password" }
+        ),
+        suggested: false,
+    })
+}
+
+/// "a, b, c, d, …": the first four, for reasons.
+fn examples(names: &[&str]) -> String {
+    let mut text = names.iter().take(4).copied().collect::<Vec<_>>().join(", ");
+    if names.len() > 4 {
+        text.push_str(", …");
+    }
+    text
+}
+
 /// Package names an apt-get dry run would remove or purge.
 fn apt_simulate(args: &[&str]) -> Result<Vec<String>, String> {
     let out = Command::new("apt-get")
@@ -381,6 +565,41 @@ pub fn clean(items: &[Leftover]) -> Result<(), Vec<String>> {
                     errors.push(format!("{pkg}: no longer a removed package, skipped"));
                 }
             }
+            Kind::SnapRevisions(revs) => {
+                // Only versions that are still old copies right now, never the one in use.
+                let now = old_snap_revisions();
+                let still: Vec<_> = revs.iter().filter(|r| now.contains(r)).cloned().collect();
+                if still.len() < revs.len() {
+                    errors.push("Some old snap versions changed since you looked and were kept".into());
+                }
+                if let Err(e) = remove_snap_revisions(&still) {
+                    errors.push(e);
+                }
+            }
+            Kind::FlatpakUnused { user, refs } => {
+                // Only if Flatpak would still remove exactly these.
+                if sorted(&flatpak_unused(*user)) != sorted(refs) {
+                    errors.push(
+                        "Unused Flatpak runtimes: the list changed since you looked, so they were kept"
+                            .into(),
+                    );
+                    continue;
+                }
+                let out = Command::new("flatpak")
+                    .args(["uninstall", "--unused", "--noninteractive", "-y"])
+                    .arg(if *user { "--user" } else { "--system" })
+                    .env("LC_ALL", "C")
+                    .stdin(Stdio::null())
+                    .output();
+                match out {
+                    Ok(out) if out.status.success() => {}
+                    Ok(out) => errors.push(format!(
+                        "Removing unused Flatpak runtimes failed: {}",
+                        String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("unknown error")
+                    )),
+                    Err(e) => errors.push(format!("Couldn't run flatpak: {e}")),
+                }
+            }
             Kind::AptAutoremove(pkgs) => {
                 // Only if apt would still remove exactly these.
                 let now = apt_simulate(&["autoremove"]).unwrap_or_default();
@@ -431,6 +650,32 @@ pub fn clean(items: &[Leftover]) -> Result<(), Vec<String>> {
     }
 
     if errors.is_empty() { Ok(()) } else { Err(errors) }
+}
+
+/// Removes old snap versions with one password prompt: one shell runs `snap remove
+/// --revision` for each pair, which are passed as arguments, never as part of the script.
+fn remove_snap_revisions(revs: &[(String, String)]) -> Result<(), String> {
+    if revs.is_empty() {
+        return Ok(());
+    }
+    const SCRIPT: &str = "status=0; while [ $# -ge 2 ]; do \
+        /usr/bin/snap remove --revision=\"$2\" \"$1\" || status=1; shift 2; done; exit $status";
+    let mut cmd = Command::new("pkexec");
+    cmd.args(["/bin/sh", "-c", SCRIPT, "sh"]).env("LC_ALL", "C");
+    for (name, rev) in revs {
+        cmd.args([name, rev]);
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) if out.status.code() == Some(126) => {
+            Err("Old snap versions: password prompt closed, so they were kept".into())
+        }
+        Ok(out) => Err(format!(
+            "Removing old snap versions failed: {}",
+            String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("unknown error")
+        )),
+        Err(e) => Err(format!("Couldn't run snap: {e}")),
+    }
 }
 
 fn sorted(list: &[String]) -> Vec<String> {
@@ -536,5 +781,43 @@ mod tests {
         assert!(!is_cleanable(&home.join(".local/share/fonts")));
         assert!(!is_cleanable(&home.join("Documents/anything")));
         assert!(!is_cleanable(Path::new("/etc/passwd")));
+    }
+
+    #[test]
+    fn finds_old_snap_versions() {
+        let text = "Name      Version   Rev    Tracking       Publisher   Notes\n\
+                    core24    20261022  2307   latest/stable  canonical** base,disabled\n\
+                    core24    20261106  2322   latest/stable  canonical** base\n\
+                    firefox   140.0     9303   latest/stable  mozilla**   disabled\n\
+                    hello     1.0       x1     latest/stable  someone     disabled\n\
+                    weird;rm  1.0       12     latest/stable  someone     disabled\n";
+        assert_eq!(
+            parse_snap_list(text),
+            vec![("core24".into(), "2307".into()), ("firefox".into(), "9303".into())]
+        );
+    }
+
+    #[test]
+    fn reads_flatpak_unused_list() {
+        let text = "\n\n 1.\t   \torg.gnome.Platform\t51\tr\n 2.\t   \torg.gnome.Platform.Locale\t51\tr\n\n\
+                    Proceed with these changes to the user installation? [Y/n]: n\n";
+        assert_eq!(parse_flatpak_unused(text), vec!["org.gnome.Platform/51", "org.gnome.Platform.Locale/51"]);
+        // Without Flatpak's confirmation question, the output isn't trusted.
+        assert!(parse_flatpak_unused(" 1.\t\torg.gnome.Platform\t51\tr\n").is_empty());
+        assert!(parse_flatpak_unused("Nothing unused to uninstall\n").is_empty());
+    }
+
+    #[test]
+    fn reads_every_installed_snap() {
+        let text = "Name              Version  Rev  Tracking       Publisher   Notes\n\
+                    core24            20261106 2322 latest/stable  canonical** base\n\
+                    firefox           140.0    9400 latest/stable  mozilla**   -\n\
+                    firmware-updater  0+git    293  latest/stable  canonical** -\n";
+        let names = parse_snap_names(text).unwrap();
+        assert_eq!(names.len(), 3);
+        assert!(names.contains("firmware-updater") && !names.contains("Name"));
+        // An unknown format means no answer, never "nothing is installed".
+        assert!(parse_snap_names("something else\nfirefox 1 2\n").is_none());
+        assert!(parse_snap_names("").is_none());
     }
 }

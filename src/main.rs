@@ -1014,12 +1014,15 @@ fn reinstall(ui: &Rc<Ui>, history_dialog: &adw::Dialog, entry: history::Entry) {
 async fn offer_cleanup(ui: &Ui, heading: &str, intro: &str, items: Vec<leftovers::Leftover>) {
     let suggested: u64 = items.iter().filter(|i| i.suggested).map(|i| i.size).sum();
     let mut body = format!(
-        "{intro} Checked items will be moved to the Trash, so you can still restore them."
+        "{intro} Checked files and folders will be moved to the Trash, so you can still restore them."
     );
-    if items.iter().any(|i| i.needs_password()) {
-        body.push_str(" Package items are removed with apt and need your password.");
+    if items.iter().any(|i| i.is_permanent()) {
+        body.push_str(
+            " Packages, old versions and runtimes can't go to the Trash: they are removed \
+             for good, and most need your password.",
+        );
     }
-    if items.iter().any(|i| !i.suggested) {
+    if items.iter().any(|i| !i.suggested && !i.is_permanent()) {
         body.push_str(
             "\n\nUnchecked items only share the app's name. Check them only if you're sure \
              they belong to it.",

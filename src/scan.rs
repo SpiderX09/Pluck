@@ -364,7 +364,7 @@ fn flatpak_sizes() -> HashMap<String, u64> {
 }
 
 /// Parses a size the way GLib prints it ("1.2 GB", "705.3 kB", "12 bytes") into bytes.
-fn parse_size(text: &str) -> Option<u64> {
+pub fn parse_size(text: &str) -> Option<u64> {
     // Flatpak may print a no-break space between number and unit.
     let text = text.replace('\u{a0}', " ");
     let (number, unit) = text.trim().split_once(' ')?;
