@@ -7,6 +7,11 @@
 <p align="center">Uninstall apps on Linux without the terminal, and clean up what they leave behind.</p>
 
 <p align="center">
+  <a href="https://github.com/SpiderX09/Pluck/actions/workflows/ci.yml"><img src="https://github.com/SpiderX09/Pluck/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/SpiderX09/Pluck/releases/latest"><img src="https://img.shields.io/github/v/release/SpiderX09/Pluck" alt="Latest release"></a>
+</p>
+
+<p align="center">
   <img src="docs/images/list.png" width="700" alt="Pluck's list of installed apps, with their sizes and a trash button on each">
 </p>
 
@@ -75,8 +80,9 @@ Download `pluck_<version>_amd64.deb` from the
 sudo apt install ./pluck_*_amd64.deb
 ```
 
-Pluck then appears in your app grid. It needs GTK 4.12 and libadwaita 1.6 or newer,
-for example Ubuntu 24.10 or Debian 13 and later. It's tested on Ubuntu 26.04.
+Pluck then appears in your app grid. It works on **Ubuntu 24.04 or later** and
+**Debian 13 or later**, and on other systems with GTK 4.12 and libadwaita 1.5 or newer.
+Every change is built, installed and run on Ubuntu 24.04, Ubuntu 26.04 and Debian 13.
 
 To remove Pluck itself:
 

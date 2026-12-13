@@ -29,7 +29,7 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             ca-certificates curl git build-essential pkg-config dpkg-dev \
             libgtk-4-dev libadwaita-1-dev
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust
         # The oldest version Pluck supports (rust-version in Cargo.toml), so that claim is tested.
         run: |
@@ -46,7 +46,7 @@ jobs:
           pluck --leftovers
       - name: Keep the .deb built on the oldest system, for releases
         if: matrix.image == 'ubuntu:24.04'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: deb
           path: dist/*.deb
