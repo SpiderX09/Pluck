@@ -67,6 +67,11 @@
     <control>touch</control>
   </supports>
   <releases>
+    <release version="0.3.1" date="2026-12-13">
+      <description>
+        <p>New: pluck --version prints the version and your system, for bug reports. The screenshots are sharper.</p>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-13">
       <description>
         <p>Pluck now finds the old versions Snap keeps after updates and Flatpak runtimes no app uses, which often add up to several gigabytes. It remembers the sort choice, and no longer risks offering an installed snap's data as a leftover.</p>

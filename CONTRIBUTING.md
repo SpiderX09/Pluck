@@ -25,6 +25,11 @@ anything, which helps when working on detection.
 To try real uninstalls safely, `tests/make-test-deb.sh` builds two harmless packages.
 For anything else, test on apps you don't need, or in a virtual machine.
 
+For README screenshots, start Pluck with `PLUCK_SCREENSHOT_DIR` set to a folder. Each
+time a file named `take` appears there, Pluck saves the window at twice its size as
+`shot-1.png`, `shot-2.png` and so on. Take them in a test home folder, so your own
+apps stay private.
+
 ## Safety rules
 
 Pluck removes software, so every change has to keep these true:

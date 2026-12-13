@@ -63,8 +63,7 @@ pub fn find_loose() -> Vec<PathBuf> {
 pub fn exec_program(exec: &str) -> Option<PathBuf> {
     split_exec(exec)
         .into_iter()
-        .skip_while(|word| word == "env" || is_env_assignment(word))
-        .next()
+        .find(|word| word != "env" && !is_env_assignment(word))
         .filter(|word| word.starts_with('/'))
         .map(PathBuf::from)
 }

@@ -1,11 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.3.1 (2026-12-13)
 
 ### Added
 
 - **`pluck --version`** prints the version, your system and the GTK and libadwaita
   versions, for bug reports.
+
+### Changed
+
+- **Sharper screenshots** in the README and the app info, at twice the resolution.
 
 ## 0.3.0 (2026-12-13)
 

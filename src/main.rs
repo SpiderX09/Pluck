@@ -328,6 +328,7 @@ fn build_window(app: &adw::Application) {
         }
     });
     ui.window.add_action(&about);
+    add_screenshot_key(&ui.window);
 
     ui.list.set_filter_func({
         let ui = Rc::downgrade(&ui);
@@ -1188,4 +1189,43 @@ fn show_about(window: &adw::ApplicationWindow) {
         .license_type(gtk::License::MitX11)
         .build()
         .present(Some(window));
+}
+
+/// For README screenshots only: with PLUCK_SCREENSHOT_DIR set, creating a file named
+/// `take` in that folder saves the window, open dialogs included, as a PNG at twice its
+/// size. Without that variable it does nothing at all.
+fn add_screenshot_key(window: &adw::ApplicationWindow) {
+    let Some(dir) = std::env::var_os("PLUCK_SCREENSHOT_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let count = Cell::new(0u32);
+    let window = window.downgrade();
+    glib::timeout_add_local(std::time::Duration::from_millis(300), move || {
+        let Some(window) = window.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        if std::fs::remove_file(dir.join("take")).is_ok() {
+            count.set(count.get() + 1);
+            let path = dir.join(format!("shot-{}.png", count.get()));
+            match save_screenshot(window.upcast_ref(), &path) {
+                Ok(()) => eprintln!("screenshot: {}", path.display()),
+                Err(e) => eprintln!("screenshot failed: {e}"),
+            }
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
+fn save_screenshot(widget: &gtk::Widget, path: &std::path::Path) -> Result<(), String> {
+    let (width, height) = (widget.width() as f32, widget.height() as f32);
+    let snapshot = gtk::Snapshot::new();
+    snapshot.scale(2.0, 2.0);
+    gtk::WidgetPaintable::new(Some(widget)).snapshot(&snapshot, width as f64, height as f64);
+    let node = snapshot.to_node().ok_or("nothing to draw")?;
+    let renderer = gtk::gsk::CairoRenderer::new();
+    renderer.realize(None::<&gtk::gdk::Surface>).map_err(|e| e.to_string())?;
+    let area = gtk::graphene::Rect::new(0.0, 0.0, width * 2.0, height * 2.0);
+    let texture = renderer.render_texture(&node, Some(&area));
+    renderer.unrealize();
+    texture.save_to_png(path).map_err(|e| e.to_string())
 }
