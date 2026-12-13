@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Pluck
+Comment=Uninstall apps and clean up what they leave behind
+Keywords=uninstall;remove;delete;app;package;apt;deb;snap;flatpak;appimage;cleanup;leftovers;
+Exec=pluck
+TryExec=pluck
+Icon=io.github.SpiderX09.Pluck
+Terminal=false
+Categories=System;PackageManager;
+StartupNotify=true

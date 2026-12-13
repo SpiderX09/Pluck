@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.SpiderX09.Pluck</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Pluck</name>
+  <summary>Uninstall apps and clean up what they leave behind</summary>
+  <developer id="io.github.spiderx09">
+    <name>SpiderX09</name>
+  </developer>
+  <description>
+    <p>
+      Pluck lists the apps on your computer, whether they came from apt, Snap,
+      Flatpak or an AppImage, and removes them with one click. No commands to
+      remember.
+    </p>
+    <ul>
+      <li>See exactly what will be removed, and how much space you get back, before anything happens</li>
+      <li>Refuses removals that would take your desktop, login or boot with them</li>
+      <li>Finds settings and caches apps leave behind, and moves them to the Trash</li>
+      <li>Offers to remove packages nothing needs any more</li>
+      <li>Remove several apps at once, sorted by size</li>
+      <li>Reinstall from the history, or bring an AppImage back from the Trash</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.SpiderX09.Pluck.desktop</launchable>
+  <url type="homepage">https://github.com/SpiderX09/Pluck</url>
+  <url type="bugtracker">https://github.com/SpiderX09/Pluck/issues</url>
+  <url type="vcs-browser">https://github.com/SpiderX09/Pluck</url>
+  <branding>
+    <color type="primary" scheme_preference="light">#a8eebb</color>
+    <color type="primary" scheme_preference="dark">#1f5c3a</color>
+  </branding>
+  <content_rating type="oars-1.1"/>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+    <control>touch</control>
+  </supports>
+  <releases>
+    <release version="0.1.0" date="2026-12-13">
+      <description>
+        <p>First release: uninstall apt, Snap, Flatpak and AppImage apps with a preview, clean up leftovers, remove several apps at once, and reinstall from the history.</p>
+      </description>
+    </release>
+  </releases>
+</component>
