@@ -30,8 +30,10 @@ Pluck is built so that it can't.
   take a package your system needs to start, log in or boot, Pluck stops and removes
   nothing. That covers essential packages, the login screen and desktop session,
   display servers, kernels, the bootloader, and the snaps Snap itself runs on.
-- **Deleted files go to the Trash.** AppImages and leftover settings are moved to the
-  Trash, never deleted, so you can get them back.
+- **Your files go to the Trash.** AppImages and the leftover settings and caches in your
+  home folder are moved to the Trash, never deleted, so you can get them back. System
+  settings of removed apt packages can't go to the Trash: apt deletes those, so the
+  cleanup list names them separately and you can uncheck them.
 - **Your password is asked only when needed.** Pluck runs as you. Only changes to
   apt packages and snaps ask for your password, through the system's usual prompt.
 

@@ -63,6 +63,11 @@
     <control>touch</control>
   </supports>
   <releases>
+    <release version="0.2.0" date="2026-12-13">
+      <description>
+        <p>Pluck now works on Ubuntu 24.04 LTS, has an About window, and is tested automatically on Ubuntu 24.04, Ubuntu 26.04 and Debian 13. Flatpak support has been tested on a real system.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-13">
       <description>
         <p>First release: uninstall apt, Snap, Flatpak and AppImage apps with a preview, clean up leftovers, remove several apps at once, and reinstall from the history.</p>
