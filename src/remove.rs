@@ -1,0 +1,412 @@
+//! Previews and performs uninstalls. Runs on a background thread.
+//!
+//! Safety rules:
+//! - Always preview first (apt dry run), and show the user the exact list.
+//! - Refuse if the list contains an essential/required package or one from PROTECTED.
+//! - Right before removing, preview again and refuse if the list changed.
+
+use std::process::Command;
+
+use std::path::PathBuf;
+
+use gtk::gio;
+use gtk::prelude::*;
+
+use crate::appimage;
+use crate::scan::{self, AppEntry, Source};
+
+/// Packages whose removal breaks booting, logging in or the desktop session,
+/// even though apt doesn't mark them essential.
+const PROTECTED: &[&str] = &[
+    "apt", "dpkg", "sudo", "login", "init", "systemd", "systemd-sysv", "udev", "dbus",
+    "dbus-broker", "polkitd", "pkexec", "policykit-1", "network-manager",
+    // Login screens and sessions.
+    "gdm3", "sddm", "lightdm", "ubuntu-session", "gnome-session", "gnome-session-bin",
+    "gnome-shell", "mutter", "plasma-desktop", "plasma-workspace", "kwin-wayland",
+    "kwin-x11", "xfce4-session", "cinnamon", "mate-session-manager",
+    // Display servers and portals.
+    "xwayland", "xserver-xorg-core", "xdg-desktop-portal", "xdg-desktop-portal-gnome",
+    "xdg-desktop-portal-gtk", "xdg-desktop-portal-kde",
+    // Boot.
+    "shim-signed", "grub-common",
+];
+const PROTECTED_PREFIXES: &[&str] = &["linux-image-", "linux-modules-", "linux-generic", "grub-"];
+
+/// Snaps the system itself runs on. Base snaps are named core, core22, core24, …
+const PROTECTED_SNAPS: &[&str] = &["snapd", "bare", "snapd-desktop-integration", "prompting-client"];
+
+pub struct Preview {
+    /// What will be removed: apt package names (the chosen one first), the Flatpak app ID,
+    /// the snap name, or for AppImages the full paths of the files moved to the Trash.
+    pub packages: Vec<String>,
+    pub freed: Option<String>,
+    /// Protected packages the removal would take with it. Non-empty means refuse.
+    pub blocked: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+pub enum Failure {
+    /// The user closed the password prompt.
+    Cancelled,
+    Error(String),
+}
+
+pub fn preview(app: &AppEntry) -> Result<Preview, String> {
+    match app.source {
+        Source::Apt => apt_preview(package(app)?),
+        Source::Flatpak => Ok(Preview {
+            packages: vec![package(app)?.to_string()],
+            freed: app.size.clone(),
+            blocked: Vec::new(),
+            warnings: Vec::new(),
+        }),
+        Source::Snap => snap_preview(app),
+        Source::AppImage => appimage_preview(app),
+        Source::Other => Err("Uninstalling this kind of app isn't supported yet.".into()),
+    }
+}
+
+/// Removes the app. `expected` is the package list the user approved.
+pub fn uninstall(app: &AppEntry, expected: &[String]) -> Result<(), Failure> {
+    match app.source {
+        Source::Apt => {
+            let pkg = package(app).map_err(Failure::Error)?;
+            let now = apt_preview(pkg).map_err(Failure::Error)?;
+            if !now.blocked.is_empty() || !same_set(&now.packages, expected) {
+                return Err(Failure::Error(
+                    "The list of packages to remove changed since you confirmed. \
+                     Nothing was removed. Please try again."
+                        .into(),
+                ));
+            }
+            // apt-get -y also refuses essential packages on its own: a second safety net.
+            run(
+                Command::new("pkexec").args([
+                    "/usr/bin/env",
+                    "DEBIAN_FRONTEND=noninteractive",
+                    "/usr/bin/apt-get",
+                    "remove",
+                    "-y",
+                    pkg,
+                ]),
+                Via::Pkexec,
+            )
+        }
+        Source::Flatpak => {
+            let id = package(app).map_err(Failure::Error)?;
+            let scope = if app.user_install { "--user" } else { "--system" };
+            // Flatpak asks polkit itself for system installs.
+            run(
+                Command::new("flatpak").args(["uninstall", "--noninteractive", scope, id]),
+                Via::Plain,
+            )
+        }
+        Source::Snap => {
+            let preview = snap_preview(app).map_err(Failure::Error)?;
+            if !preview.blocked.is_empty() {
+                return Err(Failure::Error("This snap is part of the system.".into()));
+            }
+            // Through pkexec: snapd only asks for a password itself when `snap` runs in a
+            // terminal, so from a GUI it would just say "access denied".
+            // No --terminate: if the app is open, snap refuses instead of killing it and
+            // losing unsaved work.
+            run(
+                Command::new("pkexec").args([
+                    "/usr/bin/snap",
+                    "remove",
+                    package(app).map_err(Failure::Error)?,
+                ]),
+                Via::Pkexec,
+            )
+        }
+        Source::AppImage => {
+            let now = appimage_preview(app).map_err(Failure::Error)?;
+            if !same_set(&now.packages, expected) {
+                return Err(Failure::Error(
+                    "The list of files to remove changed since you confirmed. \
+                     Nothing was removed. Please try again."
+                        .into(),
+                ));
+            }
+            // To the Trash, not deleted: the user can still restore it.
+            let mut failed = Vec::new();
+            for path in &now.packages {
+                if let Err(e) = gio::File::for_path(path).trash(None::<&gio::Cancellable>) {
+                    failed.push(format!("{path}: {}", e.message()));
+                }
+            }
+            if failed.is_empty() {
+                Ok(())
+            } else {
+                Err(Failure::Error(format!(
+                    "Couldn't move these to the Trash:\n{}",
+                    failed.join("\n")
+                )))
+            }
+        }
+        Source::Other => Err(Failure::Error(
+            "Uninstalling this kind of app isn't supported yet.".into(),
+        )),
+    }
+}
+
+/// The AppImage file plus every launcher in ~/.local/share/applications that starts it.
+fn appimage_preview(app: &AppEntry) -> Result<Preview, String> {
+    let file = app.appimage.as_ref().ok_or("This app has no AppImage file.")?;
+    let file = std::fs::canonicalize(file)
+        .map_err(|_| format!("{} no longer exists.", appimage::tilde(file)))?;
+    if !appimage::is_appimage(&file) {
+        return Err(format!(
+            "{} doesn't look like an AppImage any more. Nothing was removed.",
+            appimage::tilde(&file)
+        ));
+    }
+
+    let mut files: Vec<PathBuf> = vec![file.clone()];
+    files.extend(appimage::user_launchers_for(&file));
+
+    for path in &files {
+        if !can_trash(path) {
+            return Err(format!(
+                "You don't have permission to move {} to the Trash. It's probably in a \
+                 system folder; remove it with sudo in a terminal.",
+                appimage::tilde(path)
+            ));
+        }
+    }
+
+    let mut warnings = Vec::new();
+    if let Some(launcher) = &app.desktop_file
+        && !files.contains(launcher)
+        && !launcher.starts_with(gtk::glib::home_dir())
+    {
+        warnings.push(format!(
+            "Its launcher {} is in a system folder and stays. Remove it with sudo if you \
+             want it gone.",
+            launcher.display()
+        ));
+    }
+
+    Ok(Preview {
+        packages: files.iter().map(|p| p.display().to_string()).collect(),
+        freed: app.size.clone(),
+        blocked: Vec::new(),
+        warnings,
+    })
+}
+
+fn can_trash(path: &std::path::Path) -> bool {
+    gio::File::for_path(path)
+        .query_info(
+            "access::can-trash",
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            None::<&gio::Cancellable>,
+        )
+        .is_ok_and(|info| info.boolean("access::can-trash"))
+}
+
+fn snap_preview(app: &AppEntry) -> Result<Preview, String> {
+    let name = package(app)?;
+    // Confirms it's installed (and that snapd is running).
+    let out = Command::new("snap")
+        .args(["list", name])
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| format!("Couldn't run snap: {e}"))?;
+    if !out.status.success() {
+        return Err(tail(&String::from_utf8_lossy(&out.stderr)));
+    }
+
+    let mut warnings = Vec::new();
+    if name == "snap-store" {
+        warnings.push(
+            "App Center is how Ubuntu installs apps. To get it back later, run \
+             “sudo snap install snap-store” in a terminal."
+                .to_string(),
+        );
+    }
+    Ok(Preview {
+        packages: vec![name.to_string()],
+        freed: app.size.clone(),
+        blocked: if is_protected_snap(name) { vec![name.to_string()] } else { Vec::new() },
+        warnings,
+    })
+}
+
+fn is_protected_snap(name: &str) -> bool {
+    PROTECTED_SNAPS.contains(&name)
+        || name
+            .strip_prefix("core")
+            .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// The package name or app ID, checked so it can't be mistaken for a command option.
+fn package(app: &AppEntry) -> Result<&str, String> {
+    let name = app.package.as_deref().ok_or("This app has no package name.")?;
+    let ok = name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+-._".contains(c));
+    if ok {
+        Ok(name)
+    } else {
+        Err(format!("Unexpected package name: {name}"))
+    }
+}
+
+fn apt_preview(pkg: &str) -> Result<Preview, String> {
+    let out = Command::new("apt-get")
+        .args(["-s", "remove", pkg])
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| format!("Couldn't run apt-get: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+        return Err(tail(&format!("{stdout}{}", String::from_utf8_lossy(&out.stderr))));
+    }
+
+    // "Remv nautilus [1:50.2.2-0ubuntu0.2]" → "nautilus"
+    let mut packages: Vec<String> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("Remv "))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .map(|name| name.split(':').next().unwrap_or(name).to_string())
+        .collect();
+    if packages.is_empty() {
+        return Err(format!("apt found nothing to remove for {pkg}."));
+    }
+    // Chosen package first, then the ones it takes along.
+    packages.sort_by_key(|p| (p != pkg, p.clone()));
+
+    let debs = scan::dpkg_status();
+    let freed_kib: u64 = packages
+        .iter()
+        .filter_map(|p| debs.get(p))
+        .map(|info| info.size_kib)
+        .sum();
+    let blocked: Vec<String> = packages
+        .iter()
+        .filter(|p| debs.get(*p).is_some_and(|info| info.essential) || is_protected(p))
+        .cloned()
+        .collect();
+
+    let mut warnings = Vec::new();
+    for meta in packages.iter().filter(|p| is_desktop_metapackage(p)) {
+        warnings.push(format!(
+            "This also removes {meta}, a package that only groups other packages together. \
+             Your system keeps working, but check carefully before running “apt autoremove” \
+             later: it may offer to remove many packages."
+        ));
+    }
+
+    Ok(Preview {
+        packages,
+        freed: (freed_kib > 0).then(|| gtk::glib::format_size(freed_kib * 1024).to_string()),
+        blocked,
+        warnings,
+    })
+}
+
+pub fn is_protected(pkg: &str) -> bool {
+    PROTECTED.contains(&pkg) || PROTECTED_PREFIXES.iter().any(|p| pkg.starts_with(p))
+}
+
+/// ubuntu-desktop, ubuntu-desktop-minimal, kubuntu-desktop, …
+fn is_desktop_metapackage(pkg: &str) -> bool {
+    ["-desktop", "-desktop-minimal", "-desktop-full"]
+        .iter()
+        .any(|suffix| pkg.ends_with(suffix))
+}
+
+fn same_set(a: &[String], b: &[String]) -> bool {
+    let mut a = a.to_vec();
+    let mut b = b.to_vec();
+    a.sort();
+    b.sort();
+    a == b
+}
+
+/// How a command gets root, which decides how a closed password prompt shows up.
+#[derive(Clone, Copy, PartialEq)]
+enum Via {
+    Pkexec,
+    Plain,
+}
+
+fn run(cmd: &mut Command, via: Via) -> Result<(), Failure> {
+    let out = cmd
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| Failure::Error(format!("Couldn't start the uninstall: {e}")))?;
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    match out.status.code() {
+        Some(0) => Ok(()),
+        // pkexec: 126 = the user dismissed the password prompt.
+        Some(126) if via == Via::Pkexec => Err(Failure::Cancelled),
+        Some(127) if via == Via::Pkexec => Err(Failure::Error(
+            "Couldn't ask for your password: no polkit authentication agent is running.".into(),
+        )),
+        _ => Err(Failure::Error(tail(&output))),
+    }
+}
+
+/// The last few non-empty lines of command output, for error messages.
+fn tail(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(8)..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protects_session_and_kernel() {
+        assert!(is_protected("ubuntu-session"));
+        assert!(is_protected("gdm3"));
+        assert!(is_protected("linux-image-7.0.0-48-generic"));
+        assert!(!is_protected("gnome-calculator"));
+    }
+
+    #[test]
+    fn protects_system_snaps() {
+        assert!(is_protected_snap("snapd"));
+        assert!(is_protected_snap("core"));
+        assert!(is_protected_snap("core24"));
+        assert!(!is_protected_snap("firefox"));
+        assert!(!is_protected_snap("corekeeper"));
+    }
+
+    #[test]
+    fn spots_desktop_metapackages() {
+        assert!(is_desktop_metapackage("ubuntu-desktop-minimal"));
+        assert!(is_desktop_metapackage("kubuntu-desktop"));
+        assert!(!is_desktop_metapackage("xdg-desktop-portal-gnome"));
+    }
+
+    #[test]
+    fn rejects_option_like_names() {
+        let mut app = AppEntry {
+            name: "x".into(),
+            icon: None,
+            desktop_file: Some("/x.desktop".into()),
+            source: Source::Apt,
+            package: Some("--purge".into()),
+            appimage: None,
+            size: None,
+            essential: false,
+            user_install: false,
+            wm_class: None,
+            exec_name: None,
+        };
+        assert!(package(&app).is_err());
+        app.package = Some("gnome-calculator".into());
+        assert!(package(&app).is_ok());
+        app.package = Some("org.gnome.Calculator".into());
+        assert!(package(&app).is_ok());
+    }
+}
