@@ -12,13 +12,15 @@ use gtk::glib;
 
 use crate::appimage;
 use crate::command;
+use crate::leftovers;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Source {
     Apt,
     Flatpak,
     Snap,
     AppImage,
+    #[default]
     Other,
 }
 
@@ -40,7 +42,7 @@ impl Source {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AppEntry {
     pub name: String,
     /// Icon theme name, or an absolute path to an image file.
@@ -62,11 +64,25 @@ pub struct AppEntry {
     /// StartupWMClass and the program name from Exec=: more names its files may use.
     pub wm_class: Option<String>,
     pub exec_name: Option<String>,
+    pub version: Option<String>,
+    /// One line about the app, from its launcher.
+    pub comment: Option<String>,
+    /// Where else the same app is installed from, e.g. "Snap".
+    pub also_from: Vec<String>,
 }
 
 const GROUP: &str = "Desktop Entry";
 
 impl AppEntry {
+    /// Where it's installed from, e.g. "Snap" or "Flatpak, for you only".
+    pub fn place(&self) -> String {
+        match self.source {
+            Source::Flatpak if self.user_install => "Flatpak, for you only".into(),
+            Source::Flatpak => "Flatpak, for all users".into(),
+            source => source.label().into(),
+        }
+    }
+
     fn set_size(&mut self, bytes: u64) {
         self.size_bytes = bytes;
         self.size = format_bytes(bytes);
@@ -93,7 +109,8 @@ pub fn scan_apps() -> Vec<AppEntry> {
     let all: Vec<PathBuf> = candidates.values().flatten().cloned().collect();
     let owners = dpkg_owners(&all);
     let debs = dpkg_status();
-    let flatpaks = flatpak_sizes();
+    let flatpaks = flatpak_list();
+    let snaps = snap_versions();
 
     for app in &mut apps {
         match app.source {
@@ -113,6 +130,7 @@ pub fn scan_apps() -> Vec<AppEntry> {
                     if let Some(info) = debs.get(pkg) {
                         app.set_size(info.size_kib * 1024);
                         app.essential = info.essential;
+                        app.version = info.version.clone();
                     }
                 } else if let Some(file) = app.appimage.clone() {
                     app.source = Source::AppImage;
@@ -122,16 +140,45 @@ pub fn scan_apps() -> Vec<AppEntry> {
                 }
             }
             Source::Flatpak => {
-                let bytes = app.package.as_ref().and_then(|id| flatpaks.get(id)).copied();
-                app.set_size(bytes.unwrap_or(0));
+                let copy = app
+                    .package
+                    .as_ref()
+                    .and_then(|id| flatpaks.get(&(id.clone(), app.user_install)));
+                if let Some((version, bytes)) = copy {
+                    app.set_size(*bytes);
+                    app.version = version.clone();
+                }
             }
             Source::Snap => {
                 let bytes = app.package.as_deref().map(snap_size).unwrap_or(0);
                 app.set_size(bytes);
+                app.version = app.package.as_ref().and_then(|name| snaps.get(name)).cloned();
             }
             Source::Apt | Source::AppImage => {}
         }
     }
+
+    // A Flatpak app installed both for the user and system-wide has two launchers with one
+    // ID, and only the user's was found. List the other copy too.
+    let hidden: Vec<AppEntry> = apps
+        .iter()
+        .filter(|a| a.source == Source::Flatpak && a.user_install)
+        .filter_map(|app| {
+            let (version, bytes) = flatpaks.get(&(app.package.clone()?, false))?;
+            let file = app.desktop_file.as_ref()?.file_name()?;
+            let mut copy = AppEntry {
+                user_install: false,
+                desktop_file: Some(
+                    Path::new("/var/lib/flatpak/exports/share/applications").join(file),
+                ),
+                version: version.clone(),
+                ..app.clone()
+            };
+            copy.set_size(*bytes);
+            Some(copy)
+        })
+        .collect();
+    apps.extend(hidden);
 
     // AppImage files with no launcher.
     let launched: HashSet<PathBuf> = apps.iter().filter_map(|a| a.appimage.clone()).collect();
@@ -152,13 +199,75 @@ pub fn scan_apps() -> Vec<AppEntry> {
             size_bytes: bytes,
             essential: false,
             user_install: real.starts_with(glib::home_dir()),
-            wm_class: None,
-            exec_name: None,
+            ..Default::default()
         });
     }
 
     apps.sort_by_cached_key(|a| a.name.to_lowercase());
+    mark_duplicates(&mut apps);
     apps
+}
+
+/// Fills in `also_from` for apps installed more than once.
+fn mark_duplicates(apps: &mut [AppEntry]) {
+    let ids: Vec<HashSet<String>> = apps.iter().map(short_ids).collect();
+    let found: Vec<Vec<String>> = apps
+        .iter()
+        .enumerate()
+        .map(|(i, app)| {
+            let mut places: Vec<String> = apps
+                .iter()
+                .enumerate()
+                .filter(|(j, other)| *j != i && is_same_app(app, &ids[i], other, &ids[*j]))
+                .map(|(_, other)| other.place())
+                .collect();
+            places.sort();
+            places.dedup();
+            places
+        })
+        .collect();
+    for (app, places) in apps.iter_mut().zip(found) {
+        app.also_from = places;
+    }
+}
+
+/// Same name on screen, and some ID in common: many different apps are just called
+/// "Calculator". One package with several launchers is not a duplicate.
+fn is_same_app(a: &AppEntry, a_ids: &HashSet<String>, b: &AppEntry, b_ids: &HashSet<String>) -> bool {
+    let same_package =
+        a.source == b.source && a.package == b.package && a.user_install == b.user_install;
+    a.source != Source::Other
+        && b.source != Source::Other
+        && !same_package
+        && a.name.to_lowercase() == b.name.to_lowercase()
+        && !a_ids.is_disjoint(b_ids)
+}
+
+/// Short IDs an app goes by, lowercased: "org.mozilla.firefox" → "firefox".
+fn short_ids(app: &AppEntry) -> HashSet<String> {
+    let last = |id: &str| id.rsplit('.').next().unwrap_or(id).to_lowercase();
+    let mut ids = HashSet::new();
+    match app.source {
+        // The path of the file; its name says more.
+        Source::AppImage => {
+            if let Some(stem) = app.appimage.as_ref().and_then(|f| f.file_stem()) {
+                let stem = stem.to_string_lossy();
+                ids.insert(stem.split(['-', '_']).next().unwrap_or(&stem).to_lowercase());
+            }
+        }
+        _ => ids.extend(app.package.as_deref().map(|p| last(bare_name(p)))),
+    }
+    if app.source != Source::Snap
+        && let Some(stem) = app.desktop_file.as_ref().and_then(|f| f.file_stem())
+    {
+        ids.insert(last(&stem.to_string_lossy()));
+    }
+    ids.extend(app.wm_class.as_deref().map(last));
+    ids.extend(
+        app.exec_name.as_deref().filter(|e| !leftovers::is_wrapper(e)).map(str::to_lowercase),
+    );
+    ids.remove("");
+    ids
 }
 
 /// Every .desktop file in the XDG application dirs, user dir first.
@@ -252,6 +361,14 @@ fn read_desktop_file(path: &Path) -> Option<AppEntry> {
             .string(GROUP, "Exec")
             .ok()
             .and_then(|e| appimage::exec_name(&e)),
+        // Only AppImage launchers have this; for the others it's looked up later.
+        version: kf.string(GROUP, "X-AppImage-Version").ok().map(|s| s.to_string()),
+        comment: kf
+            .locale_string(GROUP, "Comment", None)
+            .ok()
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty()),
+        also_from: Vec::new(),
     })
 }
 
@@ -348,6 +465,7 @@ pub fn bare_name(pkg: &str) -> &str {
 pub struct DebInfo {
     pub size_kib: u64,
     pub essential: bool,
+    pub version: Option<String>,
     /// Removed, but its system settings are still there ("rc").
     pub only_config: bool,
 }
@@ -366,11 +484,14 @@ fn parse_dpkg_status(text: &str, native: &str) -> HashMap<String, DebInfo> {
     for para in text.split("\n\n") {
         let (mut name, mut arch, mut size_kib, mut essential, mut state) =
             (None, native, 0, false, "");
+        let mut version = None;
         for line in para.lines() {
             if let Some(v) = line.strip_prefix("Package: ") {
                 name = Some(v.trim());
             } else if let Some(v) = line.strip_prefix("Architecture: ") {
                 arch = v.trim();
+            } else if let Some(v) = line.strip_prefix("Version: ") {
+                version = Some(v.trim().to_string());
             } else if let Some(v) = line.strip_prefix("Installed-Size: ") {
                 size_kib = v.trim().parse().unwrap_or(0);
             } else if line == "Essential: yes" || line == "Priority: required" {
@@ -385,26 +506,49 @@ fn parse_dpkg_status(text: &str, native: &str) -> HashMap<String, DebInfo> {
         {
             let name = without_native_arch(&format!("{name}:{arch}"), native).to_string();
             let only_config = state == "config-files";
-            map.insert(name, DebInfo { size_kib, essential, only_config });
+            map.insert(name, DebInfo { size_kib, essential, version, only_config });
         }
     }
     map
 }
 
-/// Flatpak app ID → installed size in bytes.
-fn flatpak_sizes() -> HashMap<String, u64> {
-    let Ok(out) = command::ask(
-        Command::new("flatpak").args(["list", "--app", "--columns=application,size"]),
-    ) else {
+/// (Flatpak app ID, installed for the user only) → version and size in bytes.
+type Flatpaks = HashMap<(String, bool), (Option<String>, u64)>;
+
+fn flatpak_list() -> Flatpaks {
+    command::ask(
+        Command::new("flatpak")
+            .args(["list", "--app", "--columns=application,installation,version,size"]),
+    )
+    .map(|out| parse_flatpak_list(&String::from_utf8_lossy(&out.stdout)))
+    .unwrap_or_default()
+}
+
+fn parse_flatpak_list(text: &str) -> Flatpaks {
+    text.lines()
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+            let [id, installation, version, size] = cols[..] else { return None };
+            let version = (!version.is_empty()).then(|| version.to_string());
+            Some((
+                (id.to_string(), installation == "user"),
+                (version, parse_size(size).unwrap_or(0)),
+            ))
+        })
+        .collect()
+}
+
+/// Snap name → version.
+fn snap_versions() -> HashMap<String, String> {
+    let Ok(out) = command::ask(Command::new("snap").arg("list")) else {
         return HashMap::new();
     };
     String::from_utf8_lossy(&out.stdout)
         .lines()
+        .skip(1)
         .filter_map(|line| {
-            let mut cols = line.split('\t');
-            let id = cols.next()?.trim();
-            let size = cols.next()?.trim();
-            Some((id.to_string(), parse_size(size)?))
+            let mut cols = line.split_whitespace();
+            Some((cols.next()?.to_string(), cols.next()?.to_string()))
         })
         .collect()
 }
@@ -432,6 +576,44 @@ pub fn parse_size(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_same_app_from_two_places() {
+        let app = |source, name: &str, package: &str, user_install| AppEntry {
+            name: name.into(),
+            source,
+            package: Some(package.into()),
+            user_install,
+            ..Default::default()
+        };
+        let mut apps = [
+            app(Source::Snap, "Firefox", "firefox", false),
+            app(Source::Flatpak, "Firefox", "org.mozilla.firefox", true),
+            app(Source::Flatpak, "Firefox", "org.mozilla.firefox", false),
+            // Same name, different apps.
+            app(Source::Apt, "Calculator", "gnome-calculator", false),
+            app(Source::Flatpak, "Calculator", "org.example.Sums", true),
+            // One package with two launchers.
+            app(Source::Apt, "Office", "office", false),
+            app(Source::Apt, "Office", "office", false),
+        ];
+        mark_duplicates(&mut apps);
+        assert_eq!(apps[0].also_from, ["Flatpak, for all users", "Flatpak, for you only"]);
+        assert_eq!(apps[1].also_from, ["Flatpak, for all users", "Snap"]);
+        assert_eq!(apps[2].also_from, ["Flatpak, for you only", "Snap"]);
+        assert!(apps[3..].iter().all(|a| a.also_from.is_empty()));
+    }
+
+    #[test]
+    fn reads_both_copies_of_a_flatpak() {
+        let list = parse_flatpak_list(
+            "org.gnome.Weather\tuser\t49.0\t1.2\u{a0}MB\norg.gnome.Weather\tsystem\t\t2.0 MB\nodd line\n",
+        );
+        let weather = |user| &list[&("org.gnome.Weather".to_string(), user)];
+        assert_eq!(*weather(true), (Some("49.0".into()), 1_200_000));
+        assert_eq!(*weather(false), (None, 2_000_000));
+        assert_eq!(list.len(), 2);
+    }
 
     #[test]
     fn keeps_other_architectures_apart() {

@@ -169,6 +169,7 @@ struct Ui {
     window: adw::ApplicationWindow,
     title: adw::WindowTitle,
     list: gtk::ListBox,
+    scrolled: gtk::ScrolledWindow,
     stack: gtk::Stack,
     toasts: adw::ToastOverlay,
     search_entry: gtk::SearchEntry,
@@ -183,7 +184,14 @@ struct Ui {
     action_bar: gtk::ActionBar,
     selected_label: gtk::Label,
     batch_button: gtk::Button,
+    /// Says when launchers appear or disappear. It only does so while something holds it.
+    monitor: gio::AppInfoMonitor,
+    /// Counts those changes, so only the last of a series starts a scan.
+    rescan: Cell<u32>,
 }
+
+/// What a keyboard shortcut does.
+type Handler = Box<dyn Fn(&Rc<Ui>)>;
 
 /// Identifies an app across rescans.
 fn app_key(app: &AppEntry) -> String {
@@ -202,42 +210,48 @@ fn build_window(app: &adw::Application) {
         .icon_name("system-search-symbolic")
         .tooltip_text("Search")
         .build();
+    name_for_screen_readers(&search_button, "Search");
     let header = adw::HeaderBar::builder().title_widget(&title).build();
     let main_menu = gio::Menu::new();
+    main_menu.append(Some("Refresh"), Some("win.refresh"));
+    main_menu.append(Some("Keyboard Shortcuts"), Some("win.show-help-overlay"));
     main_menu.append(Some("About Pluck"), Some("win.about"));
-    header.pack_end(
-        &gtk::MenuButton::builder()
-            .icon_name("open-menu-symbolic")
-            .tooltip_text("Main Menu")
-            .primary(true)
-            .menu_model(&main_menu)
-            .build(),
-    );
+    let menu_button = gtk::MenuButton::builder()
+        .icon_name("open-menu-symbolic")
+        .tooltip_text("Main Menu")
+        .primary(true)
+        .menu_model(&main_menu)
+        .build();
+    name_for_screen_readers(&menu_button, "Main Menu");
+    header.pack_end(&menu_button);
     header.pack_end(&search_button);
     let select_button = gtk::ToggleButton::builder()
         .icon_name("selection-mode-symbolic")
         .tooltip_text("Select several apps")
         .build();
+    name_for_screen_readers(&select_button, "Select several apps");
     header.pack_end(&select_button);
     let sort_menu = gio::Menu::new();
     sort_menu.append(Some("Sort by Name"), Some("win.sort::name"));
     sort_menu.append(Some("Sort by Size"), Some("win.sort::size"));
-    header.pack_end(
-        &gtk::MenuButton::builder()
-            .icon_name("view-sort-descending-symbolic")
-            .tooltip_text("Sort")
-            .menu_model(&sort_menu)
-            .build(),
-    );
+    let sort_button = gtk::MenuButton::builder()
+        .icon_name("view-sort-descending-symbolic")
+        .tooltip_text("Sort")
+        .menu_model(&sort_menu)
+        .build();
+    name_for_screen_readers(&sort_button, "Sort");
+    header.pack_end(&sort_button);
     let leftovers_button = gtk::Button::builder()
         .icon_name("edit-clear-all-symbolic")
         .tooltip_text("Find leftovers of removed apps")
         .build();
+    name_for_screen_readers(&leftovers_button, "Find leftovers of removed apps");
     header.pack_start(&leftovers_button);
     let history_button = gtk::Button::builder()
         .icon_name("document-open-recent-symbolic")
         .tooltip_text("History")
         .build();
+    name_for_screen_readers(&history_button, "History");
     header.pack_start(&history_button);
 
     let search_entry = gtk::SearchEntry::builder()
@@ -263,6 +277,7 @@ fn build_window(app: &adw::Application) {
         .valign(gtk::Align::Start)
         .css_classes(["boxed-list"])
         .build();
+    name_for_screen_readers(&list, "Installed apps");
     let scrolled = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vexpand(true)
@@ -324,6 +339,7 @@ fn build_window(app: &adw::Application) {
         window,
         title,
         list,
+        scrolled,
         stack,
         toasts,
         search_entry,
@@ -335,6 +351,8 @@ fn build_window(app: &adw::Application) {
         action_bar,
         selected_label,
         batch_button,
+        monitor: gio::AppInfoMonitor::get(),
+        rescan: Cell::new(0),
     });
 
     ui.select_button.connect_toggled({
@@ -396,6 +414,23 @@ fn build_window(app: &adw::Application) {
     ui.window.add_action(&about);
     add_screenshot_key(&ui.window);
 
+    // Something was installed or removed, maybe outside Pluck. Package managers change many
+    // files in a row, so wait until it's quiet.
+    ui.monitor.connect_changed({
+        let ui = Rc::downgrade(&ui);
+        move |_| {
+            let Some(strong) = ui.upgrade() else { return };
+            let this = strong.rescan.get().wrapping_add(1);
+            strong.rescan.set(this);
+            let ui = ui.clone();
+            glib::timeout_add_local_once(Duration::from_secs(2), move || {
+                if let Some(ui) = ui.upgrade().filter(|ui| ui.rescan.get() == this) {
+                    load_apps(&ui);
+                }
+            });
+        }
+    });
+
     ui.list.set_filter_func({
         let ui = Rc::downgrade(&ui);
         move |row| {
@@ -420,6 +455,61 @@ fn build_window(app: &adw::Application) {
         let ui = ui.clone();
         move |_| show_history(&ui)
     });
+
+    let on_key = |name: &str, keys: &[&str], run: Handler| {
+        let action = gio::SimpleAction::new(name, None);
+        let weak = Rc::downgrade(&ui);
+        action.connect_activate(move |_, _| {
+            // Not under an open dialog.
+            if let Some(ui) = weak.upgrade().filter(|ui| ui.window.visible_dialog().is_none()) {
+                run(&ui);
+            }
+        });
+        ui.window.add_action(&action);
+        app.set_accels_for_action(&format!("win.{name}"), keys);
+    };
+    on_key("refresh", &["F5", "<Control>r"], Box::new(load_apps));
+    on_key("search", &["<Control>f"], {
+        let search_bar = search_bar.clone();
+        Box::new(move |ui| {
+            search_bar.set_search_mode(true);
+            ui.search_entry.grab_focus();
+        })
+    });
+    on_key("select", &["<Control>s"], {
+        Box::new(|ui| ui.select_button.set_active(!ui.select_button.is_active()))
+    });
+    on_key("history", &["<Control>h"], Box::new(show_history));
+    on_key("leftovers", &["<Control>l"], {
+        let button = leftovers_button.clone();
+        Box::new(move |_| button.emit_clicked())
+    });
+    on_key("quit", &["<Control>q", "<Control>w"], Box::new(|ui| ui.window.close()));
+    add_shortcuts_window(app, &ui.window);
+
+    // Escape leaves selection mode, unless there is something else to close first. In the
+    // capture phase, because the window uses Escape itself later.
+    let escape = gtk::EventControllerKey::new();
+    escape.set_propagation_phase(gtk::PropagationPhase::Capture);
+    escape.connect_key_pressed({
+        let ui = Rc::downgrade(&ui);
+        let search_bar = search_bar.clone();
+        move |_, key, _, _| match ui.upgrade() {
+            Some(ui)
+                if key == gtk::gdk::Key::Escape
+                    && ui.select_button.is_active()
+                    && !search_bar.is_search_mode()
+                    && ui.window.visible_dialog().is_none()
+                    && gtk::prelude::GtkWindowExt::focus(&ui.window)
+                        .is_none_or(|w| w.ancestor(gtk::Popover::static_type()).is_none()) =>
+            {
+                ui.select_button.set_active(false);
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
+        }
+    });
+    ui.window.add_controller(escape);
 
     leftovers_button.connect_clicked({
         let ui = ui.clone();
@@ -451,11 +541,75 @@ fn build_window(app: &adw::Application) {
     load_apps(&ui);
 }
 
+/// Buttons with only an icon need a name a screen reader can say; a tooltip isn't one.
+fn name_for_screen_readers(widget: &impl IsA<gtk::Accessible>, name: &str) {
+    // GTK may already link a label to it, such as a row's title, and that would win.
+    widget.reset_relation(gtk::AccessibleRelation::LabelledBy);
+    widget.update_property(&[gtk::accessible::Property::Label(name)]);
+}
+
+/// Every shortcut, for the shortcuts window: (group, [(what it does, keys)]).
+const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Apps",
+        &[
+            ("Search", "<Control>f"),
+            ("Show details of the app in focus", "Return"),
+            ("Uninstall the app in focus", "Delete"),
+            ("Select several apps", "<Control>s"),
+            ("Refresh the list", "F5"),
+        ],
+    ),
+    (
+        "Pluck",
+        &[
+            ("Find leftovers", "<Control>l"),
+            ("History", "<Control>h"),
+            ("Main menu", "F10"),
+            ("Keyboard shortcuts", "<Control>question"),
+            ("Quit", "<Control>q"),
+        ],
+    ),
+];
+
+fn add_shortcuts_window(app: &adw::Application, window: &adw::ApplicationWindow) {
+    let mut groups = String::new();
+    for (title, shortcuts) in SHORTCUTS {
+        groups.push_str(&format!(
+            "<child><object class='GtkShortcutsGroup'><property name='title'>{title}</property>"
+        ));
+        for (what, keys) in *shortcuts {
+            groups.push_str(&format!(
+                "<child><object class='GtkShortcutsShortcut'><property name='title'>{what}</property>\
+                 <property name='accelerator'>{}</property></object></child>",
+                glib::markup_escape_text(keys)
+            ));
+        }
+        groups.push_str("</object></child>");
+    }
+    let builder = gtk::Builder::from_string(&format!(
+        "<interface><object class='GtkShortcutsWindow' id='shortcuts'>\
+         <property name='modal'>1</property><child><object class='GtkShortcutsSection'>\
+         <property name='section-name'>shortcuts</property>{groups}</object></child>\
+         </object></interface>"
+    ));
+    if let Some(shortcuts) = builder.object::<gtk::ShortcutsWindow>("shortcuts") {
+        // This also adds the win.show-help-overlay action.
+        window.set_help_overlay(Some(&shortcuts));
+        app.set_accels_for_action("win.show-help-overlay", &["<Control>question"]);
+    }
+}
+
 /// Scans on a worker thread so the window never freezes, then fills the list.
 fn load_apps(ui: &Rc<Ui>) {
     let ui = ui.clone();
     glib::spawn_future_local(async move {
-        let apps = gio::spawn_blocking(scan::scan_apps)
+        let apps = gio::spawn_blocking(|| {
+            // GLib only watches for changes once this has been read, and after each change
+            // only once it has been read again.
+            drop(gio::AppInfo::all());
+            scan::scan_apps()
+        })
             .await
             .unwrap_or_default();
         *ui.apps.borrow_mut() = apps;
@@ -472,7 +626,22 @@ fn render(ui: &Rc<Ui>) {
         apps.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
     }
     {
-        ui.title.set_subtitle(&format!("{} apps", apps.len()));
+        // Filling the list again must not lose the user's place: keep the scroll position,
+        // and for the keyboard, the row in focus.
+        let scroll = ui.scrolled.vadjustment().value();
+        let focused = ui
+            .list
+            .focus_child()
+            .and_downcast::<gtk::ListBoxRow>()
+            .map(|row| row.index());
+        // Apps that are gone can't stay selected.
+        ui.selected.borrow_mut().retain(|key| apps.iter().any(|a| app_key(a) == *key));
+        update_selection(ui);
+
+        ui.title.set_subtitle(&match apps.len() {
+            1 => "1 app".to_string(),
+            n => format!("{n} apps"),
+        });
         ui.list.remove_all();
         *ui.haystacks.borrow_mut() = apps
             .iter()
@@ -490,6 +659,17 @@ fn render(ui: &Rc<Ui>) {
             ui.list.append(&make_row(ui, app));
         }
         apply_filter(ui);
+        if let Some(index) = focused {
+            let last = ui.haystacks.borrow().len() as i32 - 1;
+            if let Some(row) = ui.list.row_at_index(index.min(last)) {
+                row.grab_focus();
+            }
+        }
+        // After the new rows have their size.
+        let scrolled = ui.scrolled.clone();
+        glib::timeout_add_local_once(Duration::from_millis(50), move || {
+            scrolled.vadjustment().set_value(scroll);
+        });
     }
 }
 
@@ -506,13 +686,18 @@ fn apply_filter(ui: &Ui) {
 }
 
 fn make_row(ui: &Rc<Ui>, app: AppEntry) -> adw::ActionRow {
-    let mut subtitle = app.source.label().to_string();
+    // Installed more than once: say which copy this is.
+    let several = !app.also_from.is_empty();
+    let mut subtitle = if several { app.place() } else { app.source.label().to_string() };
     if let Some(pkg) = &app.package {
         subtitle.push_str(" · ");
         subtitle.push_str(pkg);
     }
     if app.essential {
         subtitle.push_str(" · system package");
+    }
+    if several {
+        subtitle.push_str(" · installed more than once");
     }
 
     let row = adw::ActionRow::builder()
@@ -521,11 +706,7 @@ fn make_row(ui: &Rc<Ui>, app: AppEntry) -> adw::ActionRow {
         .use_markup(false)
         .build();
 
-    let icon = match &app.icon {
-        Some(icon) if icon.starts_with('/') => gtk::Image::from_file(icon),
-        Some(icon) => gtk::Image::from_icon_name(icon),
-        None => gtk::Image::from_icon_name("application-x-executable"),
-    };
+    let icon = app_icon(&app);
     icon.set_pixel_size(32);
     icon.add_css_class("lowres-icon");
     row.add_prefix(&icon);
@@ -546,12 +727,13 @@ fn make_row(ui: &Rc<Ui>, app: AppEntry) -> adw::ActionRow {
     let (sensitive, tooltip) = match app.source {
         _ if app.essential => (false, "System package: can't be uninstalled".to_string()),
         Source::Apt | Source::Flatpak | Source::Snap | Source::AppImage => {
-            (true, format!("Uninstall {}", app.name))
+            (true, format!("Uninstall {}", spoken_name(&app)))
         }
         Source::Other => (false, "Unknown source: can't be uninstalled here".to_string()),
     };
     button.set_sensitive(sensitive);
     button.set_tooltip_text(Some(&tooltip));
+    name_for_screen_readers(&button, &tooltip);
     // A disabled button shows no tooltip, so put the reason on the row too.
     if !sensitive {
         row.set_tooltip_text(Some(&tooltip));
@@ -577,15 +759,157 @@ fn make_row(ui: &Rc<Ui>, app: AppEntry) -> adw::ActionRow {
             });
             row.add_prefix(&check);
             row.set_activatable_widget(Some(&check));
+            // After the line above, which links the check to the row's title.
+            name_for_screen_readers(&check, &format!("Select {}", spoken_name(&app)));
         }
         return row;
     }
     button.connect_clicked({
         let ui = ui.clone();
+        let app = app.clone();
         move |_| start_uninstall(&ui, app.clone())
     });
     row.add_suffix(&button);
+    if sensitive {
+        let delete = gtk::ShortcutController::new();
+        let button = button.clone();
+        delete.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("Delete|KP_Delete"),
+            Some(gtk::CallbackAction::new(move |_, _| {
+                button.emit_clicked();
+                glib::Propagation::Stop
+            })),
+        ));
+        row.add_controller(delete);
+    }
+    row.set_activatable(true);
+    row.connect_activated({
+        let ui = ui.clone();
+        move |_| show_details(&ui, &app, sensitive)
+    });
     row
+}
+
+/// The name, plus the source when another copy has the same name.
+fn spoken_name(app: &AppEntry) -> String {
+    if app.also_from.is_empty() {
+        app.name.clone()
+    } else {
+        format!("{} ({})", app.name, app.place())
+    }
+}
+
+/// Everything Pluck knows about one app.
+fn show_details(ui: &Rc<Ui>, app: &AppEntry, removable: bool) {
+    let dialog = adw::Dialog::builder().title("Details").content_width(440).build();
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(18)
+        .margin_top(6)
+        .margin_bottom(24)
+        .margin_start(18)
+        .margin_end(18)
+        .build();
+
+    let header = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let icon = app_icon(app);
+    icon.set_pixel_size(64);
+    header.append(&icon);
+    let text = |label: &str, class: &str| {
+        gtk::Label::builder()
+            .label(label)
+            .wrap(true)
+            .justify(gtk::Justification::Center)
+            .css_classes([class])
+            .build()
+    };
+    header.append(&text(&app.name, "title-2"));
+    if let Some(comment) = &app.comment {
+        header.append(&text(comment, "dim-label"));
+    }
+    content.append(&header);
+
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    let add = |title: &str, value: &str| {
+        let row = adw::ActionRow::builder()
+            .title(title)
+            .subtitle(value)
+            .subtitle_selectable(true)
+            .use_markup(false)
+            .css_classes(["property"])
+            .build();
+        list.append(&row);
+        row
+    };
+    if let Some(version) = &app.version {
+        add("Version", version);
+    }
+    add("Installed from", &app.place());
+    if !app.also_from.is_empty() {
+        add("Also installed from", &app.also_from.join("\n"));
+    }
+    if let Some(package) = app.package.as_ref().filter(|_| app.source != Source::AppImage) {
+        add(if app.source == Source::Flatpak { "App ID" } else { "Package" }, package);
+    }
+    if let Some(size) = &app.size {
+        add("Size", size);
+    }
+    if let Some(file) = &app.appimage {
+        add("File", &appimage::tilde(file)).add_suffix(&show_in_files_button(ui, file));
+    }
+    if let Some(file) = &app.desktop_file {
+        add("Launcher", &appimage::tilde(file)).add_suffix(&show_in_files_button(ui, file));
+    }
+    content.append(&list);
+
+    if removable {
+        let button = gtk::Button::builder()
+            .label("Uninstall…")
+            .halign(gtk::Align::Center)
+            .css_classes(["destructive-action", "pill"])
+            .build();
+        button.connect_clicked({
+            let (ui, app, dialog) = (ui.clone(), app.clone(), dialog.clone());
+            move |_| {
+                dialog.close();
+                start_uninstall(&ui, app.clone());
+            }
+        });
+        content.append(&button);
+    } else {
+        let why = if app.essential {
+            "Your system needs this package, so it can't be uninstalled."
+        } else {
+            "Pluck can't tell where this app came from, so it can't uninstall it."
+        };
+        content.append(&text(why, "dim-label"));
+    }
+
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&adw::HeaderBar::new());
+    toolbar.set_content(Some(
+        &gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .child(&content)
+            .build(),
+    ));
+    dialog.set_child(Some(&toolbar));
+    dialog.present(Some(&ui.window));
+}
+
+fn app_icon(app: &AppEntry) -> gtk::Image {
+    let icon = match &app.icon {
+        Some(icon) if icon.starts_with('/') => gtk::Image::from_file(icon),
+        Some(icon) => gtk::Image::from_icon_name(icon),
+        None => gtk::Image::from_icon_name("application-x-executable"),
+    };
+    // Decoration: the name is right next to it.
+    icon.set_accessible_role(gtk::AccessibleRole::Presentation);
+    icon
 }
 
 fn update_selection(ui: &Ui) {
@@ -775,24 +1099,24 @@ async fn confirm_batch(ui: &Ui, plan: &remove::BatchPlan) -> bool {
         if app.source == Source::Apt {
             covered.extend(preview.packages.iter().cloned());
         }
-        list.append(
-            &adw::ActionRow::builder()
-                .title(&app.name)
-                .subtitle(format!("{} · {what}", app.source.label()))
-                .use_markup(false)
-                .build(),
-        );
+        let what = format!("{} · {what}", app.place());
+        let row = adw::ActionRow::builder()
+            .title(&app.name)
+            .subtitle(&what)
+            .use_markup(false)
+            .build();
+        list.append(&row);
     }
     // Removing apt apps together can take packages none of them takes alone: show those.
     let extra: Vec<&String> = plan.apt_all.iter().filter(|p| !covered.contains(*p)).collect();
     if !extra.is_empty() {
-        list.append(
-            &adw::ActionRow::builder()
-                .title("Also removed by apt")
-                .subtitle(extra.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "))
-                .use_markup(false)
-                .build(),
-        );
+        let extra = extra.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
+        let row = adw::ActionRow::builder()
+            .title("Also removed by apt")
+            .subtitle(&extra)
+            .use_markup(false)
+            .build();
+        list.append(&row);
     }
 
     let dialog = adw::AlertDialog::builder()
@@ -1026,7 +1350,8 @@ fn show_history(ui: &Rc<Ui>) {
         .content_height(520)
         .build();
     let toolbar = adw::ToolbarView::new();
-    toolbar.add_top_bar(&adw::HeaderBar::new());
+    let header = adw::HeaderBar::new();
+    toolbar.add_top_bar(&header);
 
     if entries.is_empty() {
         toolbar.set_content(Some(
@@ -1064,9 +1389,10 @@ fn show_history(ui: &Rc<Ui>) {
             if !entry.gone.is_empty() {
                 what.push(format!("Removed for good: {}", short(&entry.gone)));
             }
+            let subtitle = format!("{} · {} · {}", entry.label(), what.join(" · "), entry.when());
             let row = adw::ActionRow::builder()
                 .title(&entry.name)
-                .subtitle(format!("{} · {} · {}", entry.label(), what.join(" · "), entry.when()))
+                .subtitle(&subtitle)
                 .use_markup(false)
                 .build();
             // The whole list, when the row shows only part of it.
@@ -1074,21 +1400,52 @@ fn show_history(ui: &Rc<Ui>) {
                 names.iter().chain(&entry.gone).map(String::as_str).collect();
             row.set_tooltip_text(Some(&all.join("\n")));
             list.append(&row);
+
+            let forget = gtk::Button::builder()
+                .icon_name("window-close-symbolic")
+                .tooltip_text("Remove from the history")
+                .valign(gtk::Align::Center)
+                .css_classes(["flat"])
+                .build();
+            name_for_screen_readers(
+                &forget,
+                &format!("Remove {} from the history", entry.name),
+            );
+            forget.connect_clicked({
+                let (ui, dialog, entry) = (ui.clone(), dialog.clone(), entry.clone());
+                move |_| forget_history(&ui, &dialog, Some(entry.clone()))
+            });
             // What was removed for good can't come back.
             if entry.packages.is_empty() {
+                row.add_suffix(&forget);
                 continue;
             }
             let button = gtk::Button::builder()
                 .label(if entry.is_in_trash() { "Restore" } else { "Reinstall" })
                 .valign(gtk::Align::Center)
                 .build();
+            name_for_screen_readers(
+                &button,
+                &format!(
+                    "{} {}",
+                    if entry.is_in_trash() { "Restore" } else { "Reinstall" },
+                    entry.name
+                ),
+            );
             button.connect_clicked({
                 let ui = ui.clone();
                 let dialog = dialog.clone();
                 move |_| reinstall(&ui, &dialog, entry.clone())
             });
             row.add_suffix(&button);
+            row.add_suffix(&forget);
         }
+        let clear = gtk::Button::builder().label("Clear…").build();
+        clear.connect_clicked({
+            let (ui, dialog) = (ui.clone(), dialog.clone());
+            move |_| forget_history(&ui, &dialog, None)
+        });
+        header.pack_start(&clear);
         toolbar.set_content(Some(
             &gtk::ScrolledWindow::builder()
                 .hscrollbar_policy(gtk::PolicyType::Never)
@@ -1106,6 +1463,43 @@ fn show_history(ui: &Rc<Ui>) {
     }
     dialog.set_child(Some(&toolbar));
     dialog.present(Some(&ui.window));
+}
+
+/// Takes one entry, or with None everything, out of the history, after asking. Files stay
+/// in the Trash.
+fn forget_history(ui: &Rc<Ui>, history_dialog: &adw::Dialog, entry: Option<history::Entry>) {
+    let (ui, history_dialog) = (ui.clone(), history_dialog.clone());
+    glib::spawn_future_local(async move {
+        let question = adw::AlertDialog::builder()
+            .heading(match &entry {
+                Some(entry) => format!("Remove {} From the History?", entry.name),
+                None => "Clear the History?".into(),
+            })
+            .body(
+                "You won't be able to bring it back from here any more. Files in the Trash \
+                 stay there, and nothing is uninstalled.",
+            )
+            .default_response("cancel")
+            .close_response("cancel")
+            .build();
+        question.add_responses(&[
+            ("cancel", "Cancel"),
+            ("remove", if entry.is_some() { "Remove" } else { "Clear" }),
+        ]);
+        question.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+        if question.choose_future(Some(&history_dialog)).await != "remove" {
+            return;
+        }
+        let done = match &entry {
+            Some(entry) => history::remove(entry),
+            None => history::clear(),
+        };
+        history_dialog.force_close();
+        if let Err(e) = done {
+            show_error(&ui, "Couldn't Change the History", &e.to_string()).await;
+        }
+        show_history(&ui);
+    });
 }
 
 fn reinstall(ui: &Rc<Ui>, history_dialog: &adw::Dialog, entry: history::Entry) {
@@ -1234,7 +1628,7 @@ async fn offer_cleanup(ui: &Ui, heading: &str, intro: &str, items: Vec<leftovers
         if item.details.is_empty() {
             let row = adw::ActionRow::builder()
                 .title(item.title())
-                .subtitle(subtitle)
+                .subtitle(&subtitle)
                 .use_markup(false)
                 .activatable_widget(&check)
                 .build();
@@ -1247,7 +1641,7 @@ async fn offer_cleanup(ui: &Ui, heading: &str, intro: &str, items: Vec<leftovers
             // Stands for several things: click the row to see each one.
             let row = adw::ExpanderRow::builder()
                 .title(item.title())
-                .subtitle(subtitle)
+                .subtitle(&subtitle)
                 .use_markup(false)
                 .build();
             row.add_prefix(&check);
@@ -1263,7 +1657,8 @@ async fn offer_cleanup(ui: &Ui, heading: &str, intro: &str, items: Vec<leftovers
             }
             list.append(&row);
         }
-        check.update_property(&[gtk::accessible::Property::Label(&item.title())]);
+        name_for_screen_readers(&check, &item.title());
+        check.update_property(&[gtk::accessible::Property::Description(&subtitle)]);
         checks.push(check);
     }
     // The total follows the checkboxes, and "Clean Up" needs something checked.
@@ -1354,6 +1749,7 @@ fn show_in_files_button(ui: &Ui, path: &std::path::Path) -> gtk::Button {
         .valign(gtk::Align::Center)
         .css_classes(["flat"])
         .build();
+    name_for_screen_readers(&button, &format!("Show {} in Files", appimage::tilde(path)));
     let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(path)));
     let window = ui.window.clone();
     button.connect_clicked(move |_| {

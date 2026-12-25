@@ -26,7 +26,8 @@ anything, which helps when working on detection.
 `tests/uninstall-test.sh` runs real uninstalls on a private package database, without
 root and without touching your system. If you change how something is removed, add a
 case to `src/system_tests.rs`. To try real uninstalls in the app,
-`tests/make-test-deb.sh` builds two harmless packages. For anything else, test on apps you don't need, or in a virtual machine.
+`tests/make-test-deb.sh` builds two harmless packages. For anything else, test on apps
+you don't need, or in a virtual machine.
 
 For README screenshots, start Pluck with `PLUCK_SCREENSHOT_DIR` set to a folder. Each
 time a file named `take` appears there, Pluck saves the window at twice its size as
@@ -48,6 +49,12 @@ Pluck removes software, so every change has to keep these true:
   for good, start unchecked.
 - **Nothing runs as root** except the commands that change system software, through
   `pkexec`, with checked arguments and never through a shell built from strings.
+
+## Accessibility
+
+Everything has to work with the keyboard alone, and new shortcuts go in `SHORTCUTS` in
+`src/main.rs`. Give buttons that show only an icon a name with
+`name_for_screen_readers`: a tooltip isn't enough.
 
 ## Pull requests
 

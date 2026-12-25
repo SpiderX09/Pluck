@@ -808,6 +808,7 @@ mod tests {
             user_install: false,
             wm_class: None,
             exec_name: None,
+            ..Default::default()
         };
         let preview = Preview {
             packages: vec![name.into()],
@@ -909,6 +910,7 @@ mod tests {
             user_install: false,
             wm_class: None,
             exec_name: None,
+            ..Default::default()
         };
         assert!(package(&app).is_err());
         app.package = Some("gnome-calculator".into());

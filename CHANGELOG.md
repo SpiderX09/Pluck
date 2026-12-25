@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.5.0 (2026-12-25)
+
+### Added
+
+- **App details.** Click an app to see its version, where it's installed from, its size
+  and its files.
+- **Apps installed more than once are marked,** such as Firefox from both Snap and
+  Flatpak, and each copy says where it comes from.
+- **Keyboard shortcuts** for everything: search, details, uninstall, selecting several
+  apps, history, leftovers. The main menu lists them.
+- **History entries can be removed,** one by one or all at once.
+
+### Changed
+
+- **The list updates itself** when apps are installed or removed outside Pluck, and keeps
+  your place while it does. F5 refreshes it by hand.
+- **Works better with screen readers.** Buttons with only an icon have names, and
+  buttons in lists say which app they are for.
+
+### Fixed
+
+- **Both copies of a Flatpak app are listed** when it's installed for you and for all
+  users. Before, the copy for all users was hidden.
+
 ## 0.4.0 (2026-12-25)
 
 ### Added

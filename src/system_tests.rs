@@ -46,6 +46,7 @@ fn app(source: Source, package: &str) -> AppEntry {
         user_install: true,
         wm_class: None,
         exec_name: None,
+        ..Default::default()
     }
 }
 

@@ -100,6 +100,10 @@ const WRAPPERS: &[&str] = &[
     "electron", "gjs", "node", "pkexec", "sudo", "gtk-launch", "xdg-open", "gio",
 ];
 
+pub fn is_wrapper(program: &str) -> bool {
+    WRAPPERS.contains(&program.to_lowercase().as_str())
+}
+
 /// Names an app's files may use. Identity names are its package/app ID (strong evidence);
 /// hints are its display name, window class and program name (weaker).
 struct Names {
@@ -142,7 +146,7 @@ fn names_for(app: &AppEntry) -> Names {
     }
     hints.extend(app.wm_class.clone());
     if let Some(exec) = &app.exec_name
-        && !WRAPPERS.contains(&exec.to_lowercase().as_str())
+        && !is_wrapper(exec)
     {
         hints.push(exec.clone());
     }
@@ -887,6 +891,7 @@ mod tests {
             user_install: false,
             wm_class: None,
             exec_name: Some("flatpak".into()),
+            ..Default::default()
         }
     }
 

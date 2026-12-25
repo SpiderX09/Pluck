@@ -163,6 +163,10 @@ pub fn remove(entry: &Entry) -> io::Result<()> {
     replace_in(&path(), entry, None)
 }
 
+pub fn clear() -> io::Result<()> {
+    fs::remove_file(path())
+}
+
 /// Swaps an entry for a changed one, such as after only part of it was restored.
 pub fn replace(entry: &Entry, with: &Entry) -> io::Result<()> {
     replace_in(&path(), entry, Some(with))

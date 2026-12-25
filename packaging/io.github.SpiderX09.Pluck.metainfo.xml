@@ -20,6 +20,7 @@
       <li>Finds settings and caches apps leave behind, and moves them to the Trash</li>
       <li>Frees space taken by unused packages, old snap versions and unused Flatpak runtimes</li>
       <li>Remove several apps at once, sorted by size</li>
+      <li>See the details of each app, and which ones are installed more than once</li>
       <li>Reinstall from the history, or bring AppImages and cleaned-up files back from the Trash</li>
     </ul>
   </description>
@@ -52,6 +53,10 @@
       <caption>Reinstall or restore from the history</caption>
       <image>https://raw.githubusercontent.com/SpiderX09/Pluck/main/docs/images/history.png</image>
     </screenshot>
+    <screenshot>
+      <caption>Details of an app, and where else it is installed from</caption>
+      <image>https://raw.githubusercontent.com/SpiderX09/Pluck/main/docs/images/details.png</image>
+    </screenshot>
   </screenshots>
   <branding>
     <color type="primary" scheme_preference="light">#a8eebb</color>
@@ -67,6 +72,11 @@
     <control>touch</control>
   </supports>
   <releases>
+    <release version="0.5.0" date="2026-12-25">
+      <description>
+        <p>Click an app to see its details. Apps installed more than once are marked, everything works from the keyboard, and screen readers get clear names. The list updates itself, and history entries can be removed.</p>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-12-25">
       <description>
         <p>Cleanups are in the history now, and you can restore them from there. Open a cleanup item to see what is in it, and follow what is being removed live. A package manager that hangs can't freeze Pluck, and the history survives crashes.</p>
