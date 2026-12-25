@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use gtk::glib;
 
@@ -305,40 +306,76 @@ fn dpkg_owners(paths: &[PathBuf]) -> HashMap<PathBuf, String> {
         let Some((pkgs, path)) = line.split_once(": ") else { continue };
         // "pkg-a, pkg-b: path" when shared; "pkg:amd64" on multi-arch.
         let pkg = pkgs.split(", ").next().unwrap_or(pkgs);
-        let pkg = pkg.split(':').next().unwrap_or(pkg);
-        map.insert(PathBuf::from(path), pkg.to_string());
+        map.insert(PathBuf::from(path), without_native_arch(pkg, native_arch()).to_string());
     }
     map
+}
+
+/// This system's main architecture, e.g. "amd64". Empty if dpkg can't say.
+fn native_arch() -> &'static str {
+    static ARCH: OnceLock<String> = OnceLock::new();
+    ARCH.get_or_init(|| {
+        Command::new("dpkg")
+            .arg("--print-architecture")
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .unwrap_or_default()
+    })
+}
+
+/// "libc6:amd64" → "libc6" on amd64, but "libc6:i386" stays: it's a different package.
+/// This is how apt itself prints names.
+fn without_native_arch<'a>(pkg: &'a str, native: &str) -> &'a str {
+    match pkg.split_once(':') {
+        Some((name, arch)) if arch == native || arch == "all" => name,
+        _ => pkg,
+    }
+}
+
+/// The package name with no architecture: "libc6:i386" → "libc6".
+pub fn bare_name(pkg: &str) -> &str {
+    pkg.split(':').next().unwrap_or(pkg)
 }
 
 pub struct DebInfo {
     pub size_kib: u64,
     pub essential: bool,
+    /// Removed, but its system settings are still there ("rc").
+    pub only_config: bool,
 }
 
-/// Installed size and essential flag of every installed apt package.
+/// Every apt package dpkg has files or settings of. Named the way apt prints them:
+/// "libc6", or "libc6:i386" for another architecture.
 pub fn dpkg_status() -> HashMap<String, DebInfo> {
+    let text = fs::read_to_string("/var/lib/dpkg/status").unwrap_or_default();
+    parse_dpkg_status(&text, native_arch())
+}
+
+fn parse_dpkg_status(text: &str, native: &str) -> HashMap<String, DebInfo> {
     let mut map = HashMap::new();
-    let Ok(text) = fs::read_to_string("/var/lib/dpkg/status") else {
-        return map;
-    };
     for para in text.split("\n\n") {
-        let (mut name, mut size_kib, mut essential, mut installed) = (None, 0, false, false);
+        let (mut name, mut arch, mut size_kib, mut essential, mut state) =
+            (None, native, 0, false, "");
         for line in para.lines() {
             if let Some(v) = line.strip_prefix("Package: ") {
                 name = Some(v.trim());
+            } else if let Some(v) = line.strip_prefix("Architecture: ") {
+                arch = v.trim();
             } else if let Some(v) = line.strip_prefix("Installed-Size: ") {
                 size_kib = v.trim().parse().unwrap_or(0);
             } else if line == "Essential: yes" || line == "Priority: required" {
                 essential = true;
             } else if let Some(v) = line.strip_prefix("Status: ") {
-                installed = v.trim().ends_with(" installed");
+                state = v.trim().rsplit(' ').next().unwrap_or("");
             }
         }
         if let Some(name) = name
-            && installed
+            && !state.is_empty()
+            && state != "not-installed"
         {
-            map.insert(name.to_string(), DebInfo { size_kib, essential });
+            let name = without_native_arch(&format!("{name}:{arch}"), native).to_string();
+            let only_config = state == "config-files";
+            map.insert(name, DebInfo { size_kib, essential, only_config });
         }
     }
     map
@@ -386,6 +423,22 @@ pub fn parse_size(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_other_architectures_apart() {
+        let text = "Package: libfoo\nStatus: install ok installed\nArchitecture: amd64\nInstalled-Size: 10\n\n\
+                    Package: libfoo\nStatus: deinstall ok config-files\nArchitecture: i386\nInstalled-Size: 20\n\n\
+                    Package: data\nStatus: install ok installed\nArchitecture: all\n\n\
+                    Package: broken\nStatus: deinstall reinstreq half-installed\nArchitecture: amd64\n\n\
+                    Package: gone\nStatus: purge ok not-installed\nArchitecture: amd64\n";
+        let debs = parse_dpkg_status(text, "amd64");
+        assert_eq!((debs["libfoo"].size_kib, debs["libfoo"].only_config), (10, false));
+        assert_eq!((debs["libfoo:i386"].size_kib, debs["libfoo:i386"].only_config), (20, true));
+        assert!(debs.contains_key("data"));
+        // Half removed is not gone.
+        assert!(!debs["broken"].only_config);
+        assert!(!debs.contains_key("gone"));
+    }
 
     #[test]
     fn parses_flatpak_sizes() {

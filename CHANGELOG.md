@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.2 (2026-12-25)
+
+### Changed
+
+- **System settings of removed apt packages start unchecked** in the cleanup window,
+  like everything else that is removed for good.
+- **The cleanup total follows the checkboxes,** and separates space freed now from
+  space freed when you empty the Trash.
+- **Uninstalling several apps reports each one.** If a command fails partway, Pluck
+  checks what is really gone, says so, and records it in the history.
+
+### Fixed
+
+- **Leftovers are checked again right before they go to the Trash.** If the app was
+  installed again in the meantime, its files are kept.
+- **Reinstalling an apt app never removes other packages.** If something you installed
+  since conflicts with it, Pluck names it and changes nothing.
+- **Data of a Flatpak app installed twice** (for you and system-wide) is no longer
+  offered for cleanup while one of the two is still installed.
+- **Packages of another architecture,** such as 32-bit ones, are no longer mixed up
+  with the 64-bit package of the same name.
+
 ## 0.3.1 (2026-12-13)
 
 ### Added

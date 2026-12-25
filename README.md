@@ -33,7 +33,7 @@ Pluck is built so that it can't.
 - **Your files go to the Trash.** AppImages and the leftover settings and caches in your
   home folder are moved to the Trash, never deleted, so you can get them back. System
   settings of removed apt packages can't go to the Trash: apt deletes those, so the
-  cleanup list names them separately and you can uncheck them.
+  cleanup list names them separately and leaves them unchecked.
 - **Your password is asked only when needed.** Pluck runs as you. Only changes to
   apt packages, snaps and system-wide Flatpaks ask for your password, through the
   system's usual prompt.
@@ -50,8 +50,8 @@ Pluck is built so that it can't.
   and other usual places.
 - **Search and sort** by name or by size, biggest first. Pluck remembers your choice.
 - **Leftover cleanup.** After an uninstall, Pluck offers to move the app's settings and
-  caches to the Trash. It only suggests folders whose name matches the app exactly, and
-  never folders that other apps share. The leftovers button finds what earlier
+  caches to the Trash. It only suggests folders whose name matches the app exactly, never
+  folders that other apps share, and shows how much space the checked items free. The leftovers button finds what earlier
   uninstalls left behind, including settings of removed apt packages and data of
   removed Flatpaks and snaps.
 - **Free up space.** Pluck also finds what piles up without you noticing: packages apt
@@ -61,7 +61,8 @@ Pluck is built so that it can't.
 - **Remove several apps at once.** Pick them, review one combined preview, and enter
   your password at most once for apt apps and once for snaps.
 - **History.** Every uninstall is recorded. Reinstall apt, Snap and Flatpak apps from
-  it, or bring an AppImage back from the Trash.
+  it, or bring an AppImage back from the Trash. If reinstalling an apt app would remove
+  something else, Pluck stops and tells you.
 
 <p align="center">
   <img src="docs/images/cleanup.png" width="420" alt="Clean Up After These Apps? Four settings and cache folders, each with its size, checked to move to the Trash">
@@ -78,8 +79,9 @@ Pluck is built so that it can't.
   first; `snap saved` lists the copies and `snap restore` brings one back.
 - **Old snap versions:** once removed, `snap revert` can't go back to them. The versions
   you use are never touched.
-- **Apps installed from a .deb file** can't be reinstalled from the history, because
-  no software source offers them. Pluck tells you so; install the .deb file again.
+- **Apps installed from a .deb file** can be reinstalled from the history only if
+  a software source also offers them. If none does, Pluck tells you so; install the .deb
+  file again.
 
 ## Install
 

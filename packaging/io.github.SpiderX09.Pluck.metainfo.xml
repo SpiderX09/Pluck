@@ -67,6 +67,11 @@
     <control>touch</control>
   </supports>
   <releases>
+    <release version="0.3.2" date="2026-12-25">
+      <description>
+        <p>Safety fixes. System settings of removed packages start unchecked, leftovers are checked again right before cleanup, and reinstalling an apt app never removes other packages. The cleanup total follows the checkboxes, and uninstalling several apps reports each one.</p>
+      </description>
+    </release>
     <release version="0.3.1" date="2026-12-13">
       <description>
         <p>New: pluck --version prints the version and your system, for bug reports. The screenshots are sharper.</p>

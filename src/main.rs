@@ -561,17 +561,20 @@ fn start_batch_uninstall(ui: &Rc<Ui>, apps: Vec<AppEntry>) {
             .can_close(false)
             .build();
         progress.present(Some(&ui.window));
-        let (plan, results, origins) = gio::spawn_blocking(move || {
+        let (plan, outcome, origins) = gio::spawn_blocking(move || {
             let origins: Vec<Option<String>> =
                 plan.items.iter().map(|(app, _)| remove::flatpak_origin(app)).collect();
-            let results = remove::uninstall_batch(&plan);
-            (plan, results, origins)
+            let outcome = remove::uninstall_batch(&plan);
+            (plan, outcome, origins)
         })
         .await
         .unwrap_or_else(|_| {
             (
                 remove::BatchPlan { items: Vec::new(), apt_all: Vec::new(), freed_bytes: 0, warnings: Vec::new() },
-                Vec::new(),
+                remove::BatchOutcome {
+                    results: Vec::new(),
+                    problems: vec!["The uninstall crashed. The app list shows what is still installed.".into()],
+                },
                 Vec::new(),
             )
         });
@@ -579,8 +582,8 @@ fn start_batch_uninstall(ui: &Rc<Ui>, apps: Vec<AppEntry>) {
 
         let mut removed = Vec::new();
         let mut failed = Vec::new();
-        let mut cancelled = false;
-        for (app, result) in results {
+        let mut cancelled = Vec::new();
+        for (app, result) in outcome.results {
             let index = plan.items.iter().position(|(a, _)| app_key(a) == app_key(&app));
             let packages = index.map(|i| plan.items[i].1.packages.clone()).unwrap_or_default();
             match result {
@@ -598,7 +601,7 @@ fn start_batch_uninstall(ui: &Rc<Ui>, apps: Vec<AppEntry>) {
                     }
                     removed.push((app, packages));
                 }
-                Err(remove::Failure::Cancelled) => cancelled = true,
+                Err(remove::Failure::Cancelled) => cancelled.push(app.name),
                 Err(remove::Failure::Error(msg)) => failed.push(format!("{}: {msg}", app.name)),
             }
         }
@@ -612,11 +615,22 @@ fn start_batch_uninstall(ui: &Rc<Ui>, apps: Vec<AppEntry>) {
                 if n == 1 { "" } else { "s" }
             )));
         }
-        if cancelled {
-            ui.toasts.add_toast(adw::Toast::new("Some uninstalls were cancelled"));
-        }
-        if !failed.is_empty() {
-            show_error(&ui, "Some Apps Weren't Uninstalled", &failed.join("\n\n")).await;
+        let partly = !removed.is_empty() && !cancelled.is_empty();
+        if !failed.is_empty() || !outcome.problems.is_empty() || partly {
+            // Say what happened to every app, not only the ones that failed.
+            let mut report = Vec::new();
+            if !removed.is_empty() {
+                let names: Vec<&str> = removed.iter().map(|(a, _)| a.name.as_str()).collect();
+                report.push(format!("Uninstalled: {}", names.join(", ")));
+            }
+            if !cancelled.is_empty() {
+                report.push(format!("Cancelled, still installed: {}", cancelled.join(", ")));
+            }
+            report.extend(failed);
+            report.extend(outcome.problems);
+            show_error(&ui, "Some Uninstalls Had Problems", &report.join("\n\n")).await;
+        } else if !cancelled.is_empty() {
+            ui.toasts.add_toast(adw::Toast::new("Uninstall cancelled"));
         }
         if removed.is_empty() {
             return;
@@ -1050,13 +1064,12 @@ fn reinstall(ui: &Rc<Ui>, history_dialog: &adw::Dialog, entry: history::Entry) {
 
 /// Lets the user pick leftovers to clean up, then cleans the chosen ones.
 async fn offer_cleanup(ui: &Ui, heading: &str, intro: &str, items: Vec<leftovers::Leftover>) {
-    let suggested: u64 = items.iter().filter(|i| i.suggested).map(|i| i.size).sum();
     let mut body = format!(
         "{intro} Checked files and folders will be moved to the Trash, so you can still restore them."
     );
     if items.iter().any(|i| i.is_permanent()) {
         body.push_str(
-            " Packages, old versions and runtimes can't go to the Trash: they are removed \
+            " System settings, packages, old versions and runtimes can't go to the Trash: they are removed \
              for good, and most need your password.",
         );
     }
@@ -1065,12 +1078,6 @@ async fn offer_cleanup(ui: &Ui, heading: &str, intro: &str, items: Vec<leftovers
             "\n\nUnchecked items only share the app's name. Check them only if you're sure \
              they belong to it.",
         );
-    }
-    if suggested > 0 {
-        body.push_str(&format!(
-            "\n\nThe checked items use {}.",
-            glib::format_size(suggested)
-        ));
     }
 
     let dialog = adw::AlertDialog::builder()
@@ -1107,12 +1114,24 @@ async fn offer_cleanup(ui: &Ui, heading: &str, intro: &str, items: Vec<leftovers
         list.append(&row);
         checks.push(check);
     }
-    // "Clean Up" only when something is checked.
+    // The total follows the checkboxes, and "Clean Up" needs something checked.
+    let total = gtk::Label::builder()
+        .wrap(true)
+        .justify(gtk::Justification::Center)
+        .css_classes(["heading"])
+        .build();
     let checks = Rc::new(checks);
+    let items = Rc::new(items);
     let update = {
         let dialog = dialog.clone();
         let checks = checks.clone();
-        move || dialog.set_response_enabled("clean", checks.iter().any(|c| c.is_active()))
+        let items = items.clone();
+        let total = total.clone();
+        move || {
+            let checked = items.iter().zip(checks.iter()).filter(|(_, c)| c.is_active());
+            total.set_label(&leftovers::selection_summary(checked.map(|(item, _)| item)));
+            dialog.set_response_enabled("clean", checks.iter().any(|c| c.is_active()));
+        }
     };
     update();
     for check in checks.iter() {
@@ -1120,14 +1139,17 @@ async fn offer_cleanup(ui: &Ui, heading: &str, intro: &str, items: Vec<leftovers
         check.connect_toggled(move |_| update());
     }
 
-    dialog.set_extra_child(Some(
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    content.append(
         &gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .propagate_natural_height(true)
             .max_content_height(300)
             .child(&list)
             .build(),
-    ));
+    );
+    content.append(&total);
+    dialog.set_extra_child(Some(&content));
 
     if dialog.choose_future(Some(&ui.window)).await != "clean" {
         return;

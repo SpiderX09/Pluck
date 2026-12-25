@@ -112,7 +112,7 @@ fn names_for(app: &AppEntry) -> Names {
     match app.source {
         Source::Apt | Source::Flatpak | Source::Snap => {
             if let Some(pkg) = &app.package {
-                identity.push(pkg.clone());
+                identity.push(scan::bare_name(pkg).to_string());
                 // org.gnome.Calculator → Calculator
                 if let Some((_, last)) = pkg.rsplit_once('.') {
                     hints.push(last.to_string());
@@ -148,14 +148,20 @@ fn names_for(app: &AppEntry) -> Names {
     Names { identity, hints }
 }
 
-/// Every name used by an app that is still installed (lowercased). Their files stay.
+/// Every name used by an app or apt package that is still installed (lowercased).
+/// Their files stay. Packages count too: command-line programs have no launcher.
 fn installed_names() -> HashSet<String> {
+    let packages = scan::dpkg_status()
+        .into_iter()
+        .filter(|(_, info)| !info.only_config)
+        .map(|(pkg, _)| scan::bare_name(&pkg).to_string());
     scan::scan_apps()
         .iter()
         .flat_map(|app| {
             let names = names_for(app);
             names.identity.into_iter().chain(names.hints)
         })
+        .chain(packages)
         .map(|n| n.to_lowercase())
         .collect()
 }
@@ -170,7 +176,11 @@ pub fn after_uninstall(app: &AppEntry, removed: &[String]) -> Vec<Leftover> {
     if app.source == Source::Flatpak
         && let Some(id) = &app.package
     {
-        found.extend(flatpak_data(&app.name, id));
+        // The same app can be installed twice, for the user and system-wide, and both
+        // use one data folder. Kept too if Flatpak can't be asked.
+        if installed_flatpaks().is_some_and(|ids| !ids.contains(id)) {
+            found.extend(flatpak_data(&app.name, id));
+        }
         found.extend(flatpak_unused_item(&app.name, app.user_install));
     }
     if app.source == Source::Apt {
@@ -195,14 +205,13 @@ pub fn orphans() -> Vec<Leftover> {
 
     // apt packages removed without purge: their name is all we know.
     for pkg in removed_with_config() {
-        let names = Names { identity: vec![pkg.clone()], hints: Vec::new() };
+        let names = Names { identity: vec![scan::bare_name(&pkg).to_string()], hints: Vec::new() };
         found.extend(search_home(&pkg, &names, &installed));
         found.push(apt_purge(&pkg, &pkg));
     }
 
     // Flatpak data with no matching installed app.
-    let flatpaks = command_lines("flatpak", &["list", "--app", "--columns=application"]);
-    if let Some(flatpaks) = flatpaks {
+    if let Some(flatpaks) = installed_flatpaks() {
         for path in children(&glib::home_dir().join(".var/app")) {
             let id = file_name(&path);
             if !flatpaks.contains(&id) {
@@ -282,8 +291,8 @@ fn apt_purge(app: &str, pkg: &str) -> Leftover {
         kind: Kind::AptPurge(pkg.to_string()),
         app: app.to_string(),
         size: 0,
-        reason: "Config files in /etc, removed with “apt purge”. Needs your password".into(),
-        suggested: true,
+        reason: "Config files in /etc, removed for good with “apt purge”. Needs your password".into(),
+        suggested: false,
     }
 }
 
@@ -323,8 +332,13 @@ fn autoremove_item(app: &str) -> Option<Leftover> {
     })
 }
 
+/// IDs of installed Flatpak apps, for the user and system-wide. None if it can't be asked.
+fn installed_flatpaks() -> Option<HashSet<String>> {
+    command_lines("flatpak", &["list", "--app", "--columns=application"])
+}
+
 /// Names of installed snaps, or None if snap can't be asked.
-fn installed_snaps() -> Option<HashSet<String>> {
+pub fn installed_snaps() -> Option<HashSet<String>> {
     let out = Command::new("snap").arg("list").env("LC_ALL", "C").output().ok()?;
     if !out.status.success() {
         return None;
@@ -500,12 +514,7 @@ fn apt_simulate(args: &[&str]) -> Result<Vec<String>, String> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.strip_prefix("Remv ").or_else(|| l.strip_prefix("Purg ")))
-        .filter_map(|rest| rest.split_whitespace().next())
-        .map(|name| name.split(':').next().unwrap_or(name).to_string())
-        .collect())
+    Ok(remove::parse_removals(&String::from_utf8_lossy(&out.stdout)))
 }
 
 fn path_leftover(app: &str, path: PathBuf, reason: &str, suggested: bool) -> Leftover {
@@ -521,13 +530,14 @@ fn path_leftover(app: &str, path: PathBuf, reason: &str, suggested: bool) -> Lef
 /// apt packages that were removed but still have config files ("rc"), minus anything
 /// boot-related: purging those can touch the bootloader or kernel files.
 fn removed_with_config() -> Vec<String> {
-    let Ok(text) = fs::read_to_string("/var/lib/dpkg/status") else { return Vec::new() };
-    text.split("\n\n")
-        .filter(|para| para.lines().any(|l| l == "Status: deinstall ok config-files"))
-        .filter_map(|para| para.lines().find_map(|l| l.strip_prefix("Package: ")))
-        .map(|p| p.trim().to_string())
+    let mut pkgs: Vec<String> = scan::dpkg_status()
+        .into_iter()
+        .filter(|(_, info)| info.only_config)
+        .map(|(pkg, _)| pkg)
         .filter(|p| !remove::is_protected(p) && !p.starts_with("linux-"))
-        .collect()
+        .collect();
+    pkgs.sort();
+    pkgs
 }
 
 fn dedupe(items: Vec<Leftover>) -> Vec<Leftover> {
@@ -547,12 +557,19 @@ fn dedupe(items: Vec<Leftover>) -> Vec<Leftover> {
 pub fn clean(items: &[Leftover]) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
     let mut purge = Vec::new();
+    // Look again: an app may have been installed since the list was made.
+    let in_use = items.iter().any(|i| matches!(i.kind, Kind::Path(_))).then(InUse::now);
 
     for item in items {
         match &item.kind {
             Kind::Path(path) => {
                 if !is_cleanable(path) {
                     errors.push(format!("{}: not in a folder this app cleans", appimage::tilde(path)));
+                } else if in_use.as_ref().is_none_or(|now| now.uses(path)) {
+                    errors.push(format!(
+                        "{}: an installed app may be using it now, so it was kept",
+                        appimage::tilde(path)
+                    ));
                 } else if let Err(e) = gio::File::for_path(path).trash(None::<&gio::Cancellable>) {
                     errors.push(format!("{}: {}", appimage::tilde(path), e.message()));
                 }
@@ -685,6 +702,71 @@ fn sorted(list: &[String]) -> Vec<String> {
     list
 }
 
+/// What is installed right now, to check that a leftover is still a leftover.
+struct InUse {
+    names: HashSet<String>,
+    /// None when Flatpak or Snap can't be asked: then their data stays.
+    flatpaks: Option<HashSet<String>>,
+    snaps: Option<HashSet<String>>,
+}
+
+impl InUse {
+    fn now() -> Self {
+        InUse {
+            names: installed_names(),
+            flatpaks: installed_flatpaks(),
+            snaps: installed_snaps(),
+        }
+    }
+
+    /// The same rules that made the list. Unsure counts as in use.
+    fn uses(&self, path: &Path) -> bool {
+        let home = glib::home_dir();
+        let name = file_name(path);
+        let listed = |ids: &Option<HashSet<String>>| ids.as_ref().is_none_or(|i| i.contains(&name));
+        if path.starts_with(home.join(".var/app")) {
+            listed(&self.flatpaks)
+        } else if path.starts_with(home.join("snap")) {
+            listed(&self.snaps)
+        } else {
+            let name = name.to_lowercase();
+            // ~/.name was matched without its dot.
+            let bare = if path.parent() == Some(home.as_path()) {
+                name.strip_prefix('.').unwrap_or(&name)
+            } else {
+                &name
+            };
+            self.names.contains(bare)
+        }
+    }
+}
+
+/// How much the checked items use, split by what happens to it: files in the Trash still
+/// take up space until it's emptied.
+pub fn selection_summary<'a>(checked: impl Iterator<Item = &'a Leftover>) -> String {
+    let (mut any, mut trash, mut freed) = (false, 0, 0);
+    for item in checked {
+        any = true;
+        if item.is_permanent() {
+            freed += item.size;
+        } else {
+            trash += item.size;
+        }
+    }
+    let size = glib::format_size;
+    match (trash > 0, freed > 0) {
+        _ if !any => "Nothing is checked".into(),
+        (true, true) => format!(
+            "Frees {} now, and {} more when you empty the Trash",
+            size(freed),
+            size(trash)
+        ),
+        (true, false) => format!("Frees {} when you empty the Trash", size(trash)),
+        (false, true) => format!("Frees {} now", size(freed)),
+        (false, false) => "The checked items use almost no space".into(),
+    }
+}
+
 /// A last check before trashing: directly inside one of the folders we search,
 /// and not one of those folders itself.
 fn is_cleanable(path: &Path) -> bool {
@@ -781,6 +863,51 @@ mod tests {
         assert!(!is_cleanable(&home.join(".local/share/fonts")));
         assert!(!is_cleanable(&home.join("Documents/anything")));
         assert!(!is_cleanable(Path::new("/etc/passwd")));
+    }
+
+    #[test]
+    fn anything_removed_for_good_starts_unchecked() {
+        let purge = apt_purge("Foo", "foo");
+        assert!(purge.is_permanent() && !purge.suggested);
+    }
+
+    #[test]
+    fn reinstalled_apps_keep_their_files() {
+        let home = glib::home_dir();
+        let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<HashSet<_>>();
+        let now = InUse {
+            names: set(&["foo"]),
+            flatpaks: Some(set(&["org.example.App"])),
+            snaps: Some(set(&["firefox"])),
+        };
+        for path in [".config/foo", ".cache/Foo", ".foo", ".var/app/org.example.App", "snap/firefox"] {
+            assert!(now.uses(&home.join(path)), "{path} is in use");
+        }
+        for path in [".config/bar", ".bar", ".var/app/org.example.Other", "snap/foo"] {
+            assert!(!now.uses(&home.join(path)), "{path} is a leftover");
+        }
+        // No answer from Flatpak or Snap means keep.
+        let unknown = InUse { names: set(&[]), flatpaks: None, snaps: None };
+        assert!(unknown.uses(&home.join(".var/app/org.example.Other")));
+        assert!(unknown.uses(&home.join("snap/foo")));
+    }
+
+    #[test]
+    fn summary_separates_trash_from_freed_space() {
+        let mut file = path_leftover("Foo", "/nonexistent".into(), "", true);
+        file.size = 2_000_000;
+        let mut runtime = apt_purge("Foo", "foo");
+        runtime.size = 3_000_000;
+        let text = |items: &[&Leftover]| {
+            selection_summary(items.iter().copied()).replace('\u{a0}', " ")
+        };
+        assert_eq!(text(&[]), "Nothing is checked");
+        assert_eq!(text(&[&file]), "Frees 2.0 MB when you empty the Trash");
+        assert_eq!(text(&[&runtime]), "Frees 3.0 MB now");
+        assert_eq!(
+            text(&[&file, &runtime]),
+            "Frees 3.0 MB now, and 2.0 MB more when you empty the Trash"
+        );
     }
 
     #[test]

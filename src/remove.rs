@@ -14,6 +14,7 @@ use gtk::prelude::*;
 
 use crate::appimage;
 use crate::history;
+use crate::leftovers;
 use crate::scan::{self, AppEntry, Source};
 
 /// Packages whose removal breaks booting, logging in or the desktop session,
@@ -248,7 +249,20 @@ fn is_protected_snap(name: &str) -> bool {
 
 /// The package name or app ID, checked so it can't be mistaken for a command option.
 fn package(app: &AppEntry) -> Result<&str, String> {
-    valid_name(app.package.as_deref().ok_or("This app has no package name.")?)
+    let name = app.package.as_deref().ok_or("This app has no package name.")?;
+    if app.source == Source::Apt { valid_apt_name(name) } else { valid_name(name) }
+}
+
+/// Like valid_name, but may end in an architecture: "libc6:i386".
+fn valid_apt_name(name: &str) -> Result<&str, String> {
+    let (pkg, arch) = name.split_once(':').unwrap_or((name, "all"));
+    let arch_ok = !arch.is_empty()
+        && arch.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if arch_ok && valid_name(pkg).is_ok() {
+        Ok(name)
+    } else {
+        Err(format!("Unexpected package name: {name}"))
+    }
 }
 
 fn valid_name(name: &str) -> Result<&str, String> {
@@ -321,13 +335,54 @@ pub fn preview_batch(apps: &[AppEntry]) -> Result<BatchPlan, String> {
     Ok(BatchPlan { items, apt_all, freed_bytes, warnings })
 }
 
+/// What a batch uninstall really did.
+#[derive(Default)]
+pub struct BatchOutcome {
+    pub results: Vec<(AppEntry, Result<(), Failure>)>,
+    /// What went wrong, once for each command that failed.
+    pub problems: Vec<String>,
+}
+
+impl BatchOutcome {
+    /// Records one command's result for all its apps. A failed command may still have
+    /// removed some of them, so `gone` checks each one.
+    fn add(
+        &mut self,
+        apps: &[&(AppEntry, Preview)],
+        result: Result<(), Failure>,
+        gone: impl Fn(&AppEntry, &Preview) -> bool,
+    ) {
+        let mut some_gone = false;
+        for (app, preview) in apps {
+            let result = match &result {
+                Err(Failure::Error(_)) if gone(app, preview) => {
+                    some_gone = true;
+                    Ok(())
+                }
+                Err(Failure::Error(_)) => {
+                    Err(Failure::Error("It's still installed.".into()))
+                }
+                other => other.clone(),
+            };
+            self.results.push((app.clone(), result));
+        }
+        if let Err(Failure::Error(msg)) = result {
+            self.problems.push(if some_gone {
+                format!("Not everything went well:\n{msg}")
+            } else {
+                msg
+            });
+        }
+    }
+}
+
 /// Removes everything in the plan: one password prompt for all apt apps, one for all
 /// snaps. Returns each app's result.
-pub fn uninstall_batch(plan: &BatchPlan) -> Vec<(AppEntry, Result<(), Failure>)> {
+pub fn uninstall_batch(plan: &BatchPlan) -> BatchOutcome {
     let of = |source: Source| -> Vec<&(AppEntry, Preview)> {
         plan.items.iter().filter(|(a, _)| a.source == source).collect()
     };
-    let mut results = Vec::new();
+    let mut outcome = BatchOutcome::default();
 
     let apt = of(Source::Apt);
     if !apt.is_empty() {
@@ -347,7 +402,12 @@ pub fn uninstall_batch(plan: &BatchPlan) -> Vec<(AppEntry, Result<(), Failure>)>
                 .args(&names);
             run(&mut cmd, Via::Pkexec)
         })();
-        results.extend(apt.iter().map(|(a, _)| (a.clone(), result.clone())));
+        let debs = scan::dpkg_status();
+        // An empty list means dpkg couldn't be read, not that everything is gone.
+        outcome.add(&apt, result, |_, preview| {
+            !debs.is_empty()
+                && preview.packages.iter().all(|p| debs.get(p).is_none_or(|i| i.only_config))
+        });
     }
 
     let snaps = of(Source::Snap);
@@ -365,13 +425,16 @@ pub fn uninstall_batch(plan: &BatchPlan) -> Vec<(AppEntry, Result<(), Failure>)>
             cmd.args(["/usr/bin/snap", "remove"]).args(&names);
             run(&mut cmd, Via::Pkexec)
         })();
-        results.extend(snaps.iter().map(|(a, _)| (a.clone(), result.clone())));
+        let installed = leftovers::installed_snaps();
+        outcome.add(&snaps, result, |app, _| {
+            installed.as_ref().zip(app.package.as_ref()).is_some_and(|(all, name)| !all.contains(name))
+        });
     }
 
     for (app, p) in of(Source::Flatpak).into_iter().chain(of(Source::AppImage)) {
-        results.push((app.clone(), uninstall(app, &p.packages)));
+        outcome.results.push((app.clone(), uninstall(app, &p.packages)));
     }
-    results
+    outcome
 }
 
 /// The Flatpak remote an app came from ("flathub"), so it can be reinstalled from there.
@@ -393,7 +456,10 @@ pub fn reinstall(entry: &history::Entry) -> Result<(), Failure> {
     let names = entry
         .packages
         .iter()
-        .map(|p| valid_name(p).map(str::to_string))
+        .map(|p| {
+            if entry.source == Source::Apt { valid_apt_name(p) } else { valid_name(p) }
+                .map(str::to_string)
+        })
         .collect::<Result<Vec<_>, _>>();
     match entry.source {
         Source::Apt => {
@@ -407,8 +473,27 @@ pub fn reinstall(entry: &history::Entry) -> Result<(), Failure> {
                     if missing.len() == 1 { "it" } else { "them" }
                 )));
             }
+            // Something installed since then may conflict with it. Installing would remove
+            // that without asking, so check first.
+            let conflicts = removed_by_install(&names).map_err(Failure::Error)?;
+            if !conflicts.is_empty() {
+                return Err(Failure::Error(format!(
+                    "Installing it again would remove {}. Nothing was changed. If you want \
+                     that, run “sudo apt install {}” in a terminal.",
+                    conflicts.join(", "),
+                    names.join(" ")
+                )));
+            }
             let mut cmd = Command::new("pkexec");
-            cmd.args(["/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "/usr/bin/apt-get", "install", "-y"])
+            // --no-remove: apt itself stops if that changed since the check.
+            cmd.args([
+                "/usr/bin/env",
+                "DEBIAN_FRONTEND=noninteractive",
+                "/usr/bin/apt-get",
+                "install",
+                "-y",
+                "--no-remove",
+            ])
                 .args(&names);
             run(&mut cmd, Via::Pkexec)
         }
@@ -432,6 +517,32 @@ pub fn reinstall(entry: &history::Entry) -> Result<(), Failure> {
         Source::AppImage => restore_from_trash(&entry.packages).map_err(Failure::Error),
         Source::Other => Err(Failure::Error("Can't reinstall this kind of app.".into())),
     }
+}
+
+/// Packages apt would remove to install these, from a dry run.
+fn removed_by_install(names: &[String]) -> Result<Vec<String>, String> {
+    let out = Command::new("apt-get")
+        .args(["-s", "install"])
+        .args(names)
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| format!("Couldn't run apt-get: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+        return Err(tail(&format!("{stdout}{}", String::from_utf8_lossy(&out.stderr))));
+    }
+    Ok(parse_removals(&stdout))
+}
+
+/// Package names an apt-get dry run would remove or purge:
+/// "Remv nautilus [1:50.2.2-0ubuntu0.2]" → "nautilus". Packages of another architecture
+/// keep it ("libc6:i386"), so they are never mixed up with this system's own.
+pub fn parse_removals(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| l.strip_prefix("Remv ").or_else(|| l.strip_prefix("Purg ")))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .map(String::from)
+        .collect()
 }
 
 /// Packages apt has no download for ("Candidate: (none)"), e.g. ones installed from a .deb.
@@ -529,13 +640,7 @@ fn apt_preview_many(pkgs: &[&str]) -> Result<Preview, String> {
         return Err(tail(&format!("{stdout}{}", String::from_utf8_lossy(&out.stderr))));
     }
 
-    // "Remv nautilus [1:50.2.2-0ubuntu0.2]" → "nautilus"
-    let mut packages: Vec<String> = stdout
-        .lines()
-        .filter_map(|line| line.strip_prefix("Remv "))
-        .filter_map(|rest| rest.split_whitespace().next())
-        .map(|name| name.split(':').next().unwrap_or(name).to_string())
-        .collect();
+    let mut packages = parse_removals(&stdout);
     if packages.is_empty() {
         return Err(format!("apt found nothing to remove for {}.", pkgs.join(", ")));
     }
@@ -573,6 +678,7 @@ fn apt_preview_many(pkgs: &[&str]) -> Result<Preview, String> {
 }
 
 pub fn is_protected(pkg: &str) -> bool {
+    let pkg = scan::bare_name(pkg);
     PROTECTED.contains(&pkg) || PROTECTED_PREFIXES.iter().any(|p| pkg.starts_with(p))
 }
 
@@ -645,6 +751,59 @@ mod tests {
             assert!(!missing.contains(&"gnome-calculator".to_string()));
         }
         assert!(not_downloadable(&["no-such-package-xyz".into()]).len() == 1);
+    }
+
+    fn batch_item(name: &str) -> (AppEntry, Preview) {
+        let app = AppEntry {
+            name: name.into(),
+            icon: None,
+            desktop_file: None,
+            source: Source::Snap,
+            package: Some(name.into()),
+            appimage: None,
+            size: None,
+            size_bytes: 0,
+            essential: false,
+            user_install: false,
+            wm_class: None,
+            exec_name: None,
+        };
+        let preview = Preview {
+            packages: vec![name.into()],
+            freed: None,
+            freed_bytes: 0,
+            blocked: Vec::new(),
+            warnings: Vec::new(),
+        };
+        (app, preview)
+    }
+
+    #[test]
+    fn failed_batch_reports_what_was_really_removed() {
+        let (a, b) = (batch_item("gone"), batch_item("kept"));
+        let mut outcome = BatchOutcome::default();
+        outcome.add(&[&a, &b], Err(Failure::Error("snap failed".into())), |app, _| app.name == "gone");
+        assert!(outcome.results[0].1.is_ok());
+        assert!(matches!(outcome.results[1].1, Err(Failure::Error(_))));
+        assert!(outcome.problems[0].contains("snap failed"));
+
+        // A closed password prompt means nothing ran.
+        let mut outcome = BatchOutcome::default();
+        outcome.add(&[&a], Err(Failure::Cancelled), |_, _| true);
+        assert!(matches!(outcome.results[0].1, Err(Failure::Cancelled)));
+        assert!(outcome.problems.is_empty());
+    }
+
+    #[test]
+    fn dry_run_keeps_the_architecture() {
+        let text = "Reading package lists...\n\
+                    Remv wine32:i386 [9.0]\nPurg libfoo [1.0]\nInst other (2.0)\n";
+        assert_eq!(parse_removals(text), vec!["wine32:i386", "libfoo"]);
+        assert!(is_protected("systemd:i386"));
+        assert!(valid_apt_name("wine32:i386").is_ok());
+        for bad in ["wine32:", "wine32:i386:x", "-o:i386", "a:--purge b"] {
+            assert!(valid_apt_name(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
