@@ -568,6 +568,12 @@ pub fn clean(items: &[Leftover], say: &dyn Fn(&str)) -> Cleaned {
             Kind::Path(path) => {
                 if !is_cleanable(path) {
                     errors.push(format!("{}: not in a folder this app cleans", appimage::tilde(path)));
+                } else if path.to_str().is_none() {
+                    errors.push(format!(
+                        "{}: its name has characters Pluck can't write down to restore it, so \
+                         it was kept",
+                        appimage::tilde(path)
+                    ));
                 } else if in_use.as_ref().is_none_or(|now| now.uses(path)) {
                     errors.push(format!(
                         "{}: an installed app may be using it now, so it was kept",

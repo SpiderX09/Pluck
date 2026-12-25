@@ -17,6 +17,7 @@ use crate::command;
 use crate::history;
 use crate::leftovers;
 use crate::scan::{self, AppEntry, Source};
+use crate::trash;
 
 /// Packages whose removal breaks booting, logging in or the desktop session,
 /// even though apt doesn't mark them essential.
@@ -62,7 +63,7 @@ pub fn preview(app: &AppEntry) -> Result<Preview, String> {
     match app.source {
         Source::Apt => apt_preview(package(app)?),
         Source::Flatpak => Ok(Preview {
-            packages: vec![package(app)?.to_string()],
+            packages: vec![flatpak_ref(app)?],
             freed: app.size.clone(),
             freed_bytes: app.size_bytes,
             blocked: Vec::new(),
@@ -121,11 +122,19 @@ fn remove_app(app: &AppEntry, expected: &[String], say: &dyn Fn(&str)) -> Result
             )
         }
         Source::Flatpak => {
-            let id = package(app).map_err(Failure::Error)?;
+            // Exactly the version the user approved, or nothing.
+            let now = flatpak_ref(app).map_err(Failure::Error)?;
+            if !same_set(std::slice::from_ref(&now), expected) {
+                return Err(Failure::Error(
+                    "The installed app changed since you confirmed. Nothing was removed. \
+                     Please try again."
+                        .into(),
+                ));
+            }
             let scope = if app.user_install { "--user" } else { "--system" };
             // Flatpak asks polkit itself for system installs.
             run(
-                Command::new("flatpak").args(["uninstall", "--noninteractive", scope, id]),
+                Command::new("flatpak").args(["uninstall", "--noninteractive", scope, &now]),
                 Via::Plain,
                 say,
             )
@@ -197,6 +206,13 @@ fn appimage_preview(app: &AppEntry) -> Result<Preview, String> {
 
     let mut files: Vec<PathBuf> = vec![file.clone()];
     files.extend(appimage::user_launchers_for(&file));
+    // The history couldn't write down such a name, so it couldn't be restored.
+    if let Some(odd) = files.iter().find(|f| f.to_str().is_none()) {
+        return Err(format!(
+            "The name of {} has characters Pluck can't handle. Rename it first.",
+            appimage::tilde(odd)
+        ));
+    }
 
     for path in &files {
         if !can_trash(path) {
@@ -276,6 +292,45 @@ fn is_protected_snap(name: &str) -> bool {
 fn package(app: &AppEntry) -> Result<&str, String> {
     let name = app.package.as_deref().ok_or("This app has no package name.")?;
     if app.source == Source::Apt { valid_apt_name(name) } else { valid_name(name) }
+}
+
+/// The exact installed app, as "org.gnome.Weather/x86_64/stable".
+fn flatpak_ref(app: &AppEntry) -> Result<String, String> {
+    let id = package(app)?;
+    let scope = if app.user_install { "--user" } else { "--system" };
+    let out = command::ask(
+        Command::new("flatpak").args(["list", "--app", scope, "--columns=ref"]),
+    )
+    .map_err(|e| format!("Couldn't run flatpak: {e}"))?;
+    if !out.status.success() {
+        return Err(tail(&String::from_utf8_lossy(&out.stderr)));
+    }
+    pick_ref(&String::from_utf8_lossy(&out.stdout), id)
+}
+
+fn pick_ref(list: &str, id: &str) -> Result<String, String> {
+    let refs: Vec<&str> =
+        list.lines().map(str::trim).filter(|r| r.split('/').next() == Some(id)).collect();
+    match refs[..] {
+        [one] => valid_ref(one).map(String::from),
+        [] => Err("It isn't installed any more.".into()),
+        // The launcher doesn't say which one it starts.
+        _ => Err(format!(
+            "Several versions of it are installed: {}. Pluck can't tell which one you mean. \
+             Remove one in a terminal with “flatpak uninstall” and its full name.",
+            refs.join(", ")
+        )),
+    }
+}
+
+/// "org.gnome.Weather/x86_64/stable", or only an app ID, as in history from before 0.5.2.
+fn valid_ref(name: &str) -> Result<&str, String> {
+    let parts: Vec<&str> = name.split('/').collect();
+    if matches!(parts.len(), 1 | 3) && parts.iter().all(|p| valid_name(p).is_ok()) {
+        Ok(name)
+    } else {
+        Err(format!("Unexpected app name: {name}"))
+    }
 }
 
 /// Like valid_name, but may end in an architecture: "libc6:i386".
@@ -481,8 +536,12 @@ pub fn reinstall(entry: &history::Entry, say: &dyn Fn(&str)) -> Result<(), Failu
         .packages
         .iter()
         .map(|p| {
-            if entry.source == Source::Apt { valid_apt_name(p) } else { valid_name(p) }
-                .map(str::to_string)
+            match entry.source {
+                Source::Apt => valid_apt_name(p),
+                Source::Flatpak => valid_ref(p),
+                _ => valid_name(p),
+            }
+            .map(str::to_string)
         })
         .collect::<Result<Vec<_>, _>>();
     match entry.source {
@@ -582,83 +641,23 @@ fn not_downloadable(names: &[String]) -> Vec<String> {
 /// Moves an entry's files back from the Trash. If only some can be moved, the history
 /// entry keeps the others.
 fn restore(entry: &history::Entry) -> Result<(), Failure> {
-    let trash = gtk::glib::user_data_dir().join("Trash");
-    let (restored, errors) = restore_from_trash(&trash, &entry.packages, entry.time);
+    let (restored, errors) = trash::restore(&entry.packages, &entry.trash, entry.time);
     if errors.is_empty() {
         return Ok(());
     }
-    let message = errors.join("\n");
+    let mut message = errors.join("\n");
     if restored.is_empty() {
         return Err(Failure::Error(message));
     }
-    let left = history::Entry {
-        packages: entry.packages.iter().filter(|p| !restored.contains(p)).cloned().collect(),
-        ..entry.clone()
-    };
+    let mut left = history::Entry { packages: Vec::new(), trash: Vec::new(), ..entry.clone() };
+    for (i, path) in entry.packages.iter().enumerate().filter(|(_, p)| !restored.contains(p)) {
+        left.packages.push(path.clone());
+        left.trash.push(entry.trash.get(i).cloned().unwrap_or_default());
+    }
     if let Err(e) = history::replace(entry, &left) {
-        eprintln!("Couldn't update the history: {e}");
+        message.push_str(&format!("\n\nThe history couldn't be updated: {e}"));
     }
     Err(Failure::Partly { removed: restored, message })
-}
-
-/// Moves files back to where they were. If the Trash has several copies of one, takes the
-/// one trashed closest to `time`. Returns the paths restored, and what went wrong.
-fn restore_from_trash(
-    trash: &std::path::Path,
-    originals: &[String],
-    time: i64,
-) -> (Vec<String>, Vec<String>) {
-    let Ok(entries) = std::fs::read_dir(trash.join("info")) else {
-        return (Vec::new(), vec!["Your Trash is empty or can't be read.".into()]);
-    };
-    let infos: Vec<(PathBuf, String, u64)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let info = e.path();
-            let text = std::fs::read_to_string(&info).ok()?;
-            let path = text.lines().find_map(|l| l.strip_prefix("Path="))?;
-            let path = gtk::glib::Uri::unescape_string(path, None::<&str>)?.to_string();
-            let away = text
-                .lines()
-                .find_map(|l| l.strip_prefix("DeletionDate="))
-                .and_then(|date| {
-                    let local = gtk::glib::TimeZone::local();
-                    gtk::glib::DateTime::from_iso8601(date.trim(), Some(&local)).ok()
-                })
-                .map_or(u64::MAX, |date| date.to_unix().abs_diff(time));
-            Some((info, path, away))
-        })
-        .collect();
-
-    let mut restored = Vec::new();
-    let mut errors = Vec::new();
-    for original in originals {
-        let target = std::path::Path::new(original);
-        if target.symlink_metadata().is_ok() {
-            errors.push(format!("{}: something is already there", appimage::tilde(target)));
-            continue;
-        }
-        let closest =
-            infos.iter().filter(|(_, path, _)| path == original).min_by_key(|(_, _, away)| *away);
-        let Some((info, _, _)) = closest else {
-            errors.push(format!("{}: not in the Trash any more", appimage::tilde(target)));
-            continue;
-        };
-        let stored = trash.join("files").join(info.file_stem().unwrap_or_default());
-        let moved = target
-            .parent()
-            .map(std::fs::create_dir_all)
-            .unwrap_or(Ok(()))
-            .and_then(|_| std::fs::rename(&stored, target));
-        match moved {
-            Ok(()) => {
-                let _ = std::fs::remove_file(info);
-                restored.push(original.clone());
-            }
-            Err(e) => errors.push(format!("{}: {e}", appimage::tilde(target))),
-        }
-    }
-    (restored, errors)
 }
 
 fn apt_preview(pkg: &str) -> Result<Preview, String> {
@@ -837,34 +836,16 @@ mod tests {
     }
 
     #[test]
-    fn restores_the_right_copy_from_the_trash() {
-        use std::fs;
-        let dir = std::env::temp_dir().join(format!("pluck-trash-{}", std::process::id()));
-        let trash = dir.join("Trash");
-        fs::create_dir_all(trash.join("info")).unwrap();
-        let target = dir.join("home/.config/my app").display().to_string();
-        let put = |name: &str, date: &str| {
-            fs::create_dir_all(trash.join("files").join(name)).unwrap();
-            fs::write(trash.join("files").join(name).join("which"), name).unwrap();
-            let path = target.replace(' ', "%20");
-            let info = format!("[Trash Info]\nPath={path}\nDeletionDate={date}\n");
-            fs::write(trash.join("info").join(format!("{name}.trashinfo")), info).unwrap();
-        };
-        put("my app", "2026-12-01T10:00:00");
-        put("my app.2", "2026-12-20T10:00:00");
-        let time = gtk::glib::DateTime::from_local(2026, 12, 1, 10, 0, 5.0).unwrap().to_unix();
-
-        let wanted = [target.clone(), dir.join("never trashed").display().to_string()];
-        let (restored, errors) = restore_from_trash(&trash, &wanted, time);
-        assert_eq!(restored, std::slice::from_ref(&target));
-        assert_eq!(errors.len(), 1);
-        assert_eq!(fs::read_to_string(format!("{target}/which")).unwrap(), "my app");
-        assert!(!trash.join("info/my app.trashinfo").exists());
-
-        // Never overwrites what is there now.
-        let (restored, errors) = restore_from_trash(&trash, &[target], time);
-        assert!(restored.is_empty() && errors[0].contains("already there"));
-        fs::remove_dir_all(dir).unwrap();
+    fn picks_exactly_one_flatpak() {
+        let list = "org.x.App/x86_64/stable\norg.x.Application/x86_64/stable\n\
+                    org.x.Two/x86_64/beta\norg.x.Two/x86_64/stable\n";
+        assert_eq!(pick_ref(list, "org.x.App").unwrap(), "org.x.App/x86_64/stable");
+        assert!(pick_ref(list, "org.x.Two").unwrap_err().contains("beta"));
+        assert!(pick_ref(list, "org.x.Gone").is_err());
+        assert!(valid_ref("org.x.App").is_ok());
+        for bad in ["--all", "org.x.App/--user/stable", "a/b", "a/b/c/d", "a//b"] {
+            assert!(valid_ref(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

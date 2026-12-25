@@ -27,7 +27,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates curl git build-essential pkg-config dpkg-dev gnupg python3 \
+            ca-certificates curl git build-essential pkg-config dpkg-dev gnupg python3 flatpak \
             libgtk-4-dev libadwaita-1-dev
       - uses: actions/checkout@v7
       - name: Install Rust
@@ -40,6 +40,8 @@ jobs:
         run: bash packaging/build-deb.sh
       - name: Uninstall, clean up and reinstall for real, on a private package database
         run: sh tests/uninstall-test.sh
+      - name: Uninstall with the real flatpak, in private folders
+        run: sh tests/flatpak-test.sh
       - name: Update from an apt repository, on a private package database
         run: bash tests/apt-repo-test.sh dist/pluck_*.deb
       - name: Install the .deb and run it

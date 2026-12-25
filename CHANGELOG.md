@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.2 (2026-12-25)
+
+### Changed
+
+- **Flatpak apps are checked again right before removal,** like all other apps: exactly
+  the version you approved is removed, or nothing. If several versions of one app are
+  installed, Pluck says so instead of guessing.
+- **Pluck tells you when the history can't be saved.** Before, only a terminal showed it.
+
+### Fixed
+
+- **Removing one history entry could remove two,** when apps with the same name were
+  uninstalled in the same second.
+- **Restoring never picks another copy.** If the file you removed is gone from the Trash,
+  Pluck says so instead of restoring an older or newer one with the same name.
+- **Files with unusual names can be restored,** such as ones with tabs or line breaks.
+
 ## 0.5.1 (2026-12-25)
 
 ### Added

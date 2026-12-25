@@ -29,6 +29,9 @@ case to `src/system_tests.rs`. To try real uninstalls in the app,
 `tests/make-test-deb.sh` builds two harmless packages. For anything else, test on apps
 you don't need, or in a virtual machine.
 
+`tests/flatpak-test.sh` does the same with the real flatpak and a tiny app, in private
+folders.
+
 `tests/apt-repo-test.sh dist/pluck_*.deb` checks updating through apt, on a private
 package database as well.
 

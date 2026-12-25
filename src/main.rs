@@ -7,6 +7,7 @@ mod scan;
 mod settings;
 #[cfg(test)]
 mod system_tests;
+mod trash;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -972,6 +973,8 @@ fn start_batch_uninstall(ui: &Rc<Ui>, apps: Vec<AppEntry>) {
         let mut removed = Vec::new();
         let mut failed = Vec::new();
         let mut cancelled = Vec::new();
+        let mut unsaved = Vec::new();
+        let mut unsaved_why = String::new();
         for (app, result) in outcome.results {
             let index = plan.items.iter().position(|(a, _)| app_key(a) == app_key(&app));
             let mut packages =
@@ -995,7 +998,8 @@ fn start_batch_uninstall(ui: &Rc<Ui>, apps: Vec<AppEntry>) {
                         origin,
                     );
                     if let Err(e) = history::add(&entry) {
-                        eprintln!("Couldn't save uninstall history: {e}");
+                        unsaved.push(entry.name);
+                        unsaved_why = e.to_string();
                     }
                     removed.push((app, packages));
                 }
@@ -1031,6 +1035,9 @@ fn start_batch_uninstall(ui: &Rc<Ui>, apps: Vec<AppEntry>) {
             show_error(&ui, "Some Uninstalls Had Problems", &report.join("\n\n")).await;
         } else if !cancelled.is_empty() {
             ui.toasts.add_toast(adw::Toast::new("Uninstall cancelled"));
+        }
+        if !unsaved.is_empty() {
+            show_unsaved(&ui, &unsaved.join(", "), &unsaved_why).await;
         }
         if removed.is_empty() {
             return;
@@ -1220,7 +1227,7 @@ fn start_uninstall(ui: &Rc<Ui>, app: AppEntry) {
                     origin,
                 );
                 if let Err(e) = history::add(&entry) {
-                    eprintln!("Couldn't save uninstall history: {e}");
+                    show_unsaved(&ui, &app.name, &e.to_string()).await;
                 }
                 let done = match app.source {
                     Source::AppImage => format!("{} was moved to the Trash", app.name),
@@ -1535,10 +1542,15 @@ fn reinstall(ui: &Rc<Ui>, history_dialog: &adw::Dialog, entry: history::Entry) {
                     let left = history::Entry { packages: Vec::new(), ..entry.clone() };
                     history::replace(&entry, &left)
                 };
-                if let Err(e) = saved {
-                    eprintln!("Couldn't update the history: {e}");
-                }
                 history_dialog.close();
+                if let Err(e) = saved {
+                    show_error(
+                        &ui,
+                        "Couldn't Update the History",
+                        &format!("{} is back, but the history still lists it.\n\n{e}", entry.name),
+                    )
+                    .await;
+                }
                 let n = entry.packages.len();
                 ui.toasts.add_toast(adw::Toast::new(&if entry.cleanup {
                     format!("{n} item{} restored", if n == 1 { "" } else { "s" })
@@ -1728,7 +1740,7 @@ async fn offer_cleanup(ui: &Ui, heading: &str, intro: &str, items: Vec<leftovers
     if !done.trashed.is_empty() || !done.gone.is_empty() {
         let entry = history::Entry::cleanup(&name, done.trashed, done.gone);
         if let Err(e) = history::add(&entry) {
-            eprintln!("Couldn't save the cleanup to the history: {e}");
+            show_unsaved(ui, &entry.name, &e.to_string()).await;
         }
     }
     if done.errors.is_empty() {
@@ -1752,14 +1764,31 @@ fn show_in_files_button(ui: &Ui, path: &std::path::Path) -> gtk::Button {
     name_for_screen_readers(&button, &format!("Show {} in Files", appimage::tilde(path)));
     let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(path)));
     let window = ui.window.clone();
+    let toasts = ui.toasts.clone();
     button.connect_clicked(move |_| {
-        launcher.open_containing_folder(Some(&window), gio::Cancellable::NONE, |result| {
+        let toasts = toasts.clone();
+        launcher.open_containing_folder(Some(&window), gio::Cancellable::NONE, move |result| {
             if let Err(e) = result {
-                eprintln!("Couldn't open the file manager: {e}");
+                let text = format!("Couldn't open the file manager: {}", e.message());
+                toasts.add_toast(adw::Toast::builder().title(text).use_markup(false).build());
             }
         });
     });
     button
+}
+
+/// Something was removed, but the history file couldn't be written.
+async fn show_unsaved(ui: &Ui, what: &str, why: &str) {
+    show_error(
+        ui,
+        "Not Saved in the History",
+        &format!(
+            "The removal worked, but this couldn't be added to the history: {what}. Pluck \
+             can't bring it back for you later. Files that went to the Trash are still \
+             there.\n\n{why}"
+        ),
+    )
+    .await;
 }
 
 async fn show_error(ui: &Ui, heading: &str, body: &str) {

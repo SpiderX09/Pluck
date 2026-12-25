@@ -175,7 +175,7 @@ your system, for bug reports.
 
 `sh tests/uninstall-test.sh` uninstalls, cleans up and reinstalls test packages with the
 real apt and dpkg, on a private package database. Your system isn't touched, and it
-needs no root, only `dpkg-dev`.
+needs no root, only `dpkg-dev`. `sh tests/flatpak-test.sh` does the same with Flatpak.
 
 To try it in the app itself, `tests/make-test-deb.sh` builds two harmless packages
 that install nothing but a launcher. The script explains how to install them.

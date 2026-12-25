@@ -72,6 +72,11 @@
     <control>touch</control>
   </supports>
   <releases>
+    <release version="0.5.2" date="2026-12-25">
+      <description>
+        <p>Safety fixes. Restoring brings back exactly the file that was removed, or nothing. Flatpak apps are checked again right before removal. Removing one history entry never removes another, and Pluck tells you when the history can't be saved.</p>
+      </description>
+    </release>
     <release version="0.5.1" date="2026-12-25">
       <description>
         <p>Pluck now updates through apt, with your other software updates. The package adds its own signed source for this; the README says how to opt out.</p>

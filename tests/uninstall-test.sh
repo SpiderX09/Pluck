@@ -86,11 +86,16 @@ CONF
 printf '#!/bin/sh\nexec "$@"\n' > "$root/bin/pkexec"
 cat > "$root/bin/flatpak" <<'FLATPAK'
 #!/bin/sh
-case "$*" in "list --app --columns=application") cat "$PLUCK_TEST_ROOT/flatpaks" ;; esac
+case "$*" in
+    "list --app --columns=application") cat "$PLUCK_TEST_ROOT/flatpaks" ;;
+    "list --app --user --columns=ref") cat "$PLUCK_TEST_ROOT/refs" ;;
+    uninstall*) echo "$*" >> "$PLUCK_TEST_ROOT/flatpak-calls" ;;
+esac
 FLATPAK
 printf '#!/bin/sh\nexit 1\n' > "$root/bin/snap"
 chmod +x "$root/bin/"*
 : > "$root/flatpaks"
+: > "$root/flatpak-calls"
 
 export PLUCK_TEST_ROOT="$root" APT_CONFIG="$root/apt.conf" DPKG_ADMINDIR="$db" \
     PLUCK_TEST_ARCH="$other"
@@ -99,4 +104,4 @@ apt-get update > "$root/update.log" 2>&1 || { cat "$root/update.log"; exit 1; }
 env HOME="$root/home" XDG_DATA_HOME="$root/home/.local/share" \
     XDG_CONFIG_HOME="$root/home/.config" XDG_DATA_DIRS="$root/usr/share" \
     PATH="$root/bin:$PATH" \
-    "$binary" --ignored --test-threads=1
+    "$binary" --ignored --skip real_flatpak --test-threads=1
