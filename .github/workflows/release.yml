@@ -25,6 +25,22 @@ jobs:
           test "v$version" = "$GITHUB_REF_NAME"
           grep -q "<release version=\"$version\"" packaging/io.github.SpiderX09.Pluck.metainfo.xml
           ls "dist/pluck_${version}_amd64.deb"
+      - name: Build the signed apt repository
+        # Before publishing, so a problem with the key stops the release.
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          GNUPGHOME="$(mktemp -d)"
+          export GNUPGHOME
+          printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --import
+          key="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/ {print $10; exit}')"
+          # The key that signs must be the one the package tells apt to trust.
+          dpkg-deb --fsys-tarfile dist/*.deb \
+            | tar -xO ./usr/share/keyrings/pluck-archive-keyring.asc > trusted.asc
+          test -n "$key"
+          test "$(gpg --show-keys --with-colons trusted.asc | awk -F: '/^fpr/ {print $10; exit}')" = "$key"
+          python3 packaging/apt/build-repo.py repo "$key" dist/*.deb
+          rm -rf "$GNUPGHOME"
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -41,3 +57,23 @@ jobs:
           } >> notes.md
           gh release create "$GITHUB_REF_NAME" dist/*.deb --verify-tag \
             --title "Pluck $version" --notes-file notes.md
+      - name: Update the apt repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A release named "apt" holds the repository. It is a prerelease and never
+          # "latest", so download links ignore it.
+          if ! gh release view apt >/dev/null 2>&1; then
+            gh release create apt --prerelease --latest=false --target "$GITHUB_SHA" \
+              --title "apt repository" \
+              --notes "Where installed copies of Pluck get their updates. To install Pluck, use the latest release instead."
+          fi
+          # The package first, then the indexes that point to it, and the signed
+          # InRelease last, so apt never sees an index without its file.
+          gh release upload apt repo/*.deb --clobber
+          gh release upload apt repo/Packages repo/Packages.gz repo/Release repo/Release.gpg --clobber
+          gh release upload apt repo/InRelease --clobber
+          current="$(basename repo/*.deb)"
+          gh release view apt --json assets -q '.assets[].name' \
+            | grep '\.deb$' | { grep -vxF "$current" || true; } \
+            | while read -r old; do gh release delete-asset apt "$old" --yes; done

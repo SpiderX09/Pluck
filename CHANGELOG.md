@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.1 (2026-12-25)
+
+### Added
+
+- **Updates through apt.** The package adds Pluck's own signed apt source, so new
+  versions arrive with your other software updates. Install this version by hand once;
+  the ones after it come by themselves. To opt out, delete
+  `/etc/apt/sources.list.d/pluck.sources`.
+
+### Changed
+
+- **The README is easier to read,** with the screenshots in two columns.
+
 ## 0.5.0 (2026-12-25)
 
 ### Added

@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+# dpkg keeps conffiles on remove, but removes the keyring. Hide the source
+# from APT until reinstall. Never touch it on upgrade or failed upgrades.
+source_file="${DPKG_ROOT:-}/etc/apt/sources.list.d/pluck.sources"
+saved="${source_file%/*}/.pluck.sources.removed"
+case "$1" in
+    remove)
+        if [ -f "$source_file" ] || [ -L "$source_file" ]; then
+            mv -T "$source_file" "$saved"
+        fi
+        ;;
+    purge)
+        rm -f "$saved"
+        ;;
+esac

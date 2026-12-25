@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+# On reinstall dpkg remembers a missing conffile. Restore only a source
+# saved by postrm, after unpacking the keyring. Respect a manual opt-out.
+source_file="${DPKG_ROOT:-}/etc/apt/sources.list.d/pluck.sources"
+saved="${source_file%/*}/.pluck.sources.removed"
+if [ "$1" = configure ] && { [ -f "$saved" ] || [ -L "$saved" ]; }; then
+    if [ ! -e "$source_file" ] && [ ! -L "$source_file" ]; then
+        mv -T "$saved" "$source_file"
+    fi
+fi

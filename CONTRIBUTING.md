@@ -29,6 +29,9 @@ case to `src/system_tests.rs`. To try real uninstalls in the app,
 `tests/make-test-deb.sh` builds two harmless packages. For anything else, test on apps
 you don't need, or in a virtual machine.
 
+`tests/apt-repo-test.sh dist/pluck_*.deb` checks updating through apt, on a private
+package database as well.
+
 For README screenshots, start Pluck with `PLUCK_SCREENSHOT_DIR` set to a folder. Each
 time a file named `take` appears there, Pluck saves the window at twice its size as
 `shot-1.png`, `shot-2.png` and so on. Take them in a test home folder, so your own

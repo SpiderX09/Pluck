@@ -18,6 +18,43 @@
 Pluck lists the apps on your computer, whether they came from **apt**, **Snap**,
 **Flatpak** or an **AppImage**, and removes them with one click. No commands to look up.
 
+## At a glance
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/images/preview.png"><img src="docs/images/preview.png" width="100%" alt="Uninstall Calculator? The dialog lists the package gnome-calculator and the 3.5 MB it frees"></a>
+      <br><b>See everything first</b><br>Exactly what will go, before anything happens.
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/images/blocked.png"><img src="docs/images/blocked.png" width="100%" alt="Can't Uninstall Files: removing it would also remove ubuntu-session and xdg-desktop-portal-gnome. Nothing was removed."></a>
+      <br><b>Your system stays safe</b><br>Removals that would break it are refused.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/images/cleanup.png"><img src="docs/images/cleanup.png" width="100%" alt="Clean Up After These Apps? Four settings and cache folders, each with its size, checked to move to the Trash"></a>
+      <br><b>Clean up what stays behind</b><br>Settings and caches go to the Trash.
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/images/space.png"><img src="docs/images/space.png" width="100%" alt="Leftovers of Removed Apps: an old Flatpak data folder, 4 old snap versions using 1.0 GB and 3 unused Flatpak runtimes using 1.6 GB"></a>
+      <br><b>Free up space</b><br>Old snap versions and unused Flatpak runtimes.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/images/details.png"><img src="docs/images/details.png" width="100%" alt="Details of Firefox: its version, that it comes from Snap and is also installed from Flatpak, its size and its launcher"></a>
+      <br><b>Know your apps</b><br>Version, source, size and files.
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/images/history.png"><img src="docs/images/history.png" width="100%" alt="History with a cleanup and two AppImages, each with a Restore button"></a>
+      <br><b>Change your mind</b><br>Reinstall apps and restore files.
+    </td>
+  </tr>
+</table>
+
+Click an image to see it larger.
+
 ## Safe by design
 
 Uninstalling on Linux can go wrong in ways that are hard to notice until you restart.
@@ -38,45 +75,34 @@ Pluck is built so that it can't.
   apt packages, snaps and system-wide Flatpaks ask for your password, through the
   system's usual prompt.
 
-<p align="center">
-  <img src="docs/images/preview.png" width="420" alt="Uninstall Calculator? The dialog lists the package gnome-calculator and the 3.5 MB it frees">
-  <img src="docs/images/blocked.png" width="420" alt="Can't Uninstall Files: removing it would also remove ubuntu-session and xdg-desktop-portal-gnome. Nothing was removed.">
-</p>
-
 ## Features
 
-- **Every kind of app in one list:** apt packages, snaps, Flatpaks (per-user and
-  system) and AppImages, wherever they are: `~/Applications`, `~/Downloads`, `/opt`
-  and other usual places.
-- **Search and sort** by name or by size, biggest first. Pluck remembers your choice.
-- **App details.** Click an app to see its version, source, size and files. Apps
-  installed more than once, such as from both Snap and Flatpak, are marked.
-- **Keyboard and screen reader friendly.** Press Ctrl+? for the shortcuts.
-- **Leftover cleanup.** After an uninstall, Pluck offers to move the app's settings and
-  caches to the Trash. It only suggests folders whose name matches the app exactly,
-  never folders that other apps share, and shows how much space the checked items free.
-  Open an item to see what is in it. The leftovers button finds what earlier uninstalls
-  left behind, including settings of removed apt packages and data of removed Flatpaks
-  and snaps.
-- **Free up space.** Pluck also finds what piles up without you noticing: packages apt
-  no longer needs, the old versions Snap keeps after every update, and Flatpak runtimes
-  no app uses any more. These often add up to several gigabytes. They start unchecked,
-  and each is checked again right before removal: anything that changed is kept.
-- **Remove several apps at once.** Pick them, review one combined preview, and enter
-  your password at most once for apt apps and once for snaps.
-- **History.** Every uninstall and cleanup is recorded. Reinstall apt, Snap and Flatpak
-  apps from it, or bring AppImages and cleaned-up files back from the Trash. If
-  reinstalling an apt app would remove something else, Pluck stops and tells you.
+**Finding apps**
 
-<p align="center">
-  <img src="docs/images/cleanup.png" width="420" alt="Clean Up After These Apps? Four settings and cache folders, each with its size, checked to move to the Trash">
-  <img src="docs/images/history.png" width="420" alt="History with a cleanup and two AppImages, each with a Restore button">
-</p>
+- **Everything in one list:** apt packages, snaps, Flatpaks (for you or for all users)
+  and AppImages in `~/Applications`, `~/Downloads`, `/opt` and other usual places.
+- **Search, and sort** by name or size.
+- **Details** of each app. Apps installed more than once, such as from both Snap and
+  Flatpak, are marked.
 
-<p align="center">
-  <img src="docs/images/space.png" width="420" alt="Leftovers of Removed Apps: an old Flatpak data folder, 4 old snap versions using 1.0 GB and 3 unused Flatpak runtimes using 1.6 GB">
-  <img src="docs/images/details.png" width="420" alt="Details of Firefox: its version, that it comes from Snap and is also installed from Flatpak, its size and its launcher">
-</p>
+**Removing them**
+
+- **Several at once,** with one combined preview, and your password at most once for apt
+  apps and once for snaps.
+- **Leftover cleanup** after an uninstall. Only folders whose name matches the app
+  exactly are suggested, never ones that other apps share.
+- **Older leftovers too:** a button finds what earlier uninstalls left behind.
+
+**Afterwards**
+
+- **Free up space** taken by packages apt no longer needs, old snap versions and unused
+  Flatpak runtimes. They start unchecked, and are checked again right before removal.
+- **History** of every uninstall and cleanup. Reinstall apps, or bring AppImages and
+  cleaned-up files back from the Trash. If reinstalling an apt app would remove
+  something else, Pluck stops and tells you.
+
+Everything works from the keyboard (press Ctrl+? for the shortcuts) and with screen
+readers.
 
 ## Good to know
 
@@ -100,6 +126,20 @@ sudo apt install ./pluck_*_amd64.deb
 Pluck then appears in your app grid. It works on **Ubuntu 24.04 or later** and
 **Debian 13 or later**, and on other systems with GTK 4.12 and libadwaita 1.5 or newer.
 Every change is built, installed and run on Ubuntu 24.04, Ubuntu 26.04 and Debian 13.
+
+### Updates
+
+From version 0.5.1 on, Pluck updates with the rest of your system, through your software
+updater or:
+
+```sh
+sudo apt update && sudo apt upgrade
+```
+
+The package adds Pluck's own signed apt source for this. To update by hand instead,
+delete `/etc/apt/sources.list.d/pluck.sources`; upgrades won't bring it back.
+
+### Remove
 
 To remove Pluck itself:
 

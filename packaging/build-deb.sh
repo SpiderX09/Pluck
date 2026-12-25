@@ -13,6 +13,10 @@ for tool in cargo dpkg-deb dpkg-shlibdeps; do
     command -v "$tool" >/dev/null 2>&1 || { echo "$tool is required" >&2; exit 1; }
 done
 
+# The key that signs the apt repository. The tests use one of their own.
+KEYRING="${PLUCK_KEYRING:-$PROJECT_DIR/packaging/apt/pluck-archive-keyring.asc}"
+[ -s "$KEYRING" ] || { echo "$KEYRING is missing: see packaging/apt/make-key.sh" >&2; exit 1; }
+
 cd "$PROJECT_DIR"
 # Rust keeps source paths for error messages; keep the builder's home folder out of them.
 CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
@@ -29,6 +33,9 @@ install -D -m 0644 "packaging/$APP_ID.desktop" "$ROOT/usr/share/applications/$AP
 install -D -m 0644 "packaging/$APP_ID.metainfo.xml" "$ROOT/usr/share/metainfo/$APP_ID.metainfo.xml"
 install -D -m 0644 "packaging/$APP_ID.svg" "$ROOT/usr/share/icons/hicolor/scalable/apps/$APP_ID.svg"
 install -D -m 0644 LICENSE "$ROOT/usr/share/doc/pluck/copyright"
+# Updates through apt. The source is a conffile, so deleting it to stop updates lasts.
+install -D -m 0644 packaging/apt/pluck.sources "$ROOT/etc/apt/sources.list.d/pluck.sources"
+install -D -m 0644 "$KEYRING" "$ROOT/usr/share/keyrings/pluck-archive-keyring.asc"
 
 # Library dependencies, worked out from the binary itself.
 mkdir -p "$BUILD/debian"
@@ -58,7 +65,10 @@ Description: Uninstall apps and clean up what they leave behind
  from the history.
 CONTROL
 
+echo /etc/apt/sources.list.d/pluck.sources > "$ROOT/DEBIAN/conffiles"
+
 chmod -R u=rwX,go=rX "$ROOT"
+install -m 0755 packaging/debian/postinst packaging/debian/postrm "$ROOT/DEBIAN/"
 mkdir -p "$DEST_DIR"
 OUT="$DEST_DIR/pluck_${VERSION}_${ARCH}.deb"
 dpkg-deb --root-owner-group --build "$ROOT" "$OUT"

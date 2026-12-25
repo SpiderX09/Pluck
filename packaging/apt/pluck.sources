@@ -1,0 +1,7 @@
+# Pluck updates. Added by the pluck package so new versions arrive with your
+# other software updates. Delete this file to stop them; upgrades of the
+# package will not add it back.
+Types: deb
+URIs: https://github.com/SpiderX09/Pluck/releases/download/apt/
+Suites: ./
+Signed-By: /usr/share/keyrings/pluck-archive-keyring.asc

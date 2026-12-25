@@ -72,6 +72,11 @@
     <control>touch</control>
   </supports>
   <releases>
+    <release version="0.5.1" date="2026-12-25">
+      <description>
+        <p>Pluck now updates through apt, with your other software updates. The package adds its own signed source for this; the README says how to opt out.</p>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-12-25">
       <description>
         <p>Click an app to see its details. Apps installed more than once are marked, everything works from the keyboard, and screen readers get clear names. The list updates itself, and history entries can be removed.</p>
