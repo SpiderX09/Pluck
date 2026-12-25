@@ -13,6 +13,7 @@ use gtk::gio;
 use gtk::prelude::*;
 
 use crate::appimage;
+use crate::command;
 use crate::history;
 use crate::leftovers;
 use crate::scan::{self, AppEntry, Source};
@@ -53,6 +54,8 @@ pub enum Failure {
     /// The user closed the password prompt.
     Cancelled,
     Error(String),
+    /// It's gone, or some of it is, but something went wrong. `removed` is what went.
+    Partly { removed: Vec<String>, message: String },
 }
 
 pub fn preview(app: &AppEntry) -> Result<Preview, String> {
@@ -71,8 +74,34 @@ pub fn preview(app: &AppEntry) -> Result<Preview, String> {
     }
 }
 
-/// Removes the app. `expected` is the package list the user approved.
-pub fn uninstall(app: &AppEntry, expected: &[String]) -> Result<(), Failure> {
+/// Removes the app. `expected` is the package list the user approved. `say` gets short
+/// texts about what is happening.
+pub fn uninstall(app: &AppEntry, expected: &[String], say: &dyn Fn(&str)) -> Result<(), Failure> {
+    match remove_app(app, expected, say) {
+        // The command failed, but did it remove the app anyway?
+        Err(Failure::Error(message)) if is_gone(app, expected) => {
+            Err(Failure::Partly { removed: expected.to_vec(), message })
+        }
+        result => result,
+    }
+}
+
+/// Whether apt or Snap no longer has the app. False when that can't be told.
+fn is_gone(app: &AppEntry, packages: &[String]) -> bool {
+    match app.source {
+        Source::Apt => {
+            let debs = scan::dpkg_status();
+            // An empty list means dpkg couldn't be read, not that everything is gone.
+            !debs.is_empty() && packages.iter().all(|p| debs.get(p).is_none_or(|i| i.only_config))
+        }
+        Source::Snap => leftovers::installed_snaps()
+            .zip(app.package.as_ref())
+            .is_some_and(|(all, name)| !all.contains(name)),
+        _ => false,
+    }
+}
+
+fn remove_app(app: &AppEntry, expected: &[String], say: &dyn Fn(&str)) -> Result<(), Failure> {
     match app.source {
         Source::Apt => {
             let pkg = package(app).map_err(Failure::Error)?;
@@ -86,15 +115,9 @@ pub fn uninstall(app: &AppEntry, expected: &[String]) -> Result<(), Failure> {
             }
             // apt-get -y also refuses essential packages on its own: a second safety net.
             run(
-                Command::new("pkexec").args([
-                    "/usr/bin/env",
-                    "DEBIAN_FRONTEND=noninteractive",
-                    "/usr/bin/apt-get",
-                    "remove",
-                    "-y",
-                    pkg,
-                ]),
+                apt_as_root(&["remove", "-y"]).arg(pkg),
                 Via::Pkexec,
+                say,
             )
         }
         Source::Flatpak => {
@@ -104,6 +127,7 @@ pub fn uninstall(app: &AppEntry, expected: &[String]) -> Result<(), Failure> {
             run(
                 Command::new("flatpak").args(["uninstall", "--noninteractive", scope, id]),
                 Via::Plain,
+                say,
             )
         }
         Source::Snap => {
@@ -122,6 +146,7 @@ pub fn uninstall(app: &AppEntry, expected: &[String]) -> Result<(), Failure> {
                     package(app).map_err(Failure::Error)?,
                 ]),
                 Via::Pkexec,
+                say,
             )
         }
         Source::AppImage => {
@@ -134,20 +159,23 @@ pub fn uninstall(app: &AppEntry, expected: &[String]) -> Result<(), Failure> {
                 ));
             }
             // To the Trash, not deleted: the user can still restore it.
+            let mut removed = Vec::new();
             let mut failed = Vec::new();
             for path in &now.packages {
-                if let Err(e) = gio::File::for_path(path).trash(None::<&gio::Cancellable>) {
-                    failed.push(format!("{path}: {}", e.message()));
+                match gio::File::for_path(path).trash(None::<&gio::Cancellable>) {
+                    Ok(()) => removed.push(path.clone()),
+                    Err(e) => failed.push(format!("{path}: {}", e.message())),
                 }
             }
             if failed.is_empty() {
-                Ok(())
-            } else {
-                Err(Failure::Error(format!(
-                    "Couldn't move these to the Trash:\n{}",
-                    failed.join("\n")
-                )))
+                return Ok(());
             }
+            let message = format!("Couldn't move these to the Trash:\n{}", failed.join("\n"));
+            Err(if removed.is_empty() {
+                Failure::Error(message)
+            } else {
+                Failure::Partly { removed, message }
+            })
         }
         Source::Other => Err(Failure::Error(
             "Uninstalling this kind of app isn't supported yet.".into(),
@@ -214,10 +242,7 @@ fn can_trash(path: &std::path::Path) -> bool {
 fn snap_preview(app: &AppEntry) -> Result<Preview, String> {
     let name = package(app)?;
     // Confirms it's installed (and that snapd is running).
-    let out = Command::new("snap")
-        .args(["list", name])
-        .env("LC_ALL", "C")
-        .output()
+    let out = command::ask(Command::new("snap").args(["list", name]))
         .map_err(|e| format!("Couldn't run snap: {e}"))?;
     if !out.status.success() {
         return Err(tail(&String::from_utf8_lossy(&out.stderr)));
@@ -377,15 +402,20 @@ impl BatchOutcome {
 }
 
 /// Removes everything in the plan: one password prompt for all apt apps, one for all
-/// snaps. Returns each app's result.
-pub fn uninstall_batch(plan: &BatchPlan) -> BatchOutcome {
+/// snaps. Returns each app's result. `say` gets short texts about what is happening.
+pub fn uninstall_batch(plan: &BatchPlan, say: &dyn Fn(&str)) -> BatchOutcome {
     let of = |source: Source| -> Vec<&(AppEntry, Preview)> {
         plan.items.iter().filter(|(a, _)| a.source == source).collect()
     };
     let mut outcome = BatchOutcome::default();
 
+    let step = |n: usize, what: &str| {
+        say(&format!("Removing {n} {what}{}", if n == 1 { "" } else { "s" }));
+    };
+
     let apt = of(Source::Apt);
     if !apt.is_empty() {
+        step(apt.len(), "apt app");
         let result = (|| {
             let names: Vec<&str> =
                 apt.iter().map(|(a, _)| package(a)).collect::<Result<_, _>>().map_err(Failure::Error)?;
@@ -397,21 +427,14 @@ pub fn uninstall_batch(plan: &BatchPlan) -> BatchOutcome {
                         .into(),
                 ));
             }
-            let mut cmd = Command::new("pkexec");
-            cmd.args(["/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "/usr/bin/apt-get", "remove", "-y"])
-                .args(&names);
-            run(&mut cmd, Via::Pkexec)
+            run(apt_as_root(&["remove", "-y"]).args(&names), Via::Pkexec, say)
         })();
-        let debs = scan::dpkg_status();
-        // An empty list means dpkg couldn't be read, not that everything is gone.
-        outcome.add(&apt, result, |_, preview| {
-            !debs.is_empty()
-                && preview.packages.iter().all(|p| debs.get(p).is_none_or(|i| i.only_config))
-        });
+        outcome.add(&apt, result, |app, preview| is_gone(app, &preview.packages));
     }
 
     let snaps = of(Source::Snap);
     if !snaps.is_empty() {
+        step(snaps.len(), "snap");
         let result = (|| {
             let mut names = Vec::new();
             for (app, _) in &snaps {
@@ -423,16 +446,14 @@ pub fn uninstall_batch(plan: &BatchPlan) -> BatchOutcome {
             }
             let mut cmd = Command::new("pkexec");
             cmd.args(["/usr/bin/snap", "remove"]).args(&names);
-            run(&mut cmd, Via::Pkexec)
+            run(&mut cmd, Via::Pkexec, say)
         })();
-        let installed = leftovers::installed_snaps();
-        outcome.add(&snaps, result, |app, _| {
-            installed.as_ref().zip(app.package.as_ref()).is_some_and(|(all, name)| !all.contains(name))
-        });
+        outcome.add(&snaps, result, |app, preview| is_gone(app, &preview.packages));
     }
 
     for (app, p) in of(Source::Flatpak).into_iter().chain(of(Source::AppImage)) {
-        outcome.results.push((app.clone(), uninstall(app, &p.packages)));
+        say(&format!("Removing {}", app.name));
+        outcome.results.push((app.clone(), uninstall(app, &p.packages, say)));
     }
     outcome
 }
@@ -443,16 +464,19 @@ pub fn flatpak_origin(app: &AppEntry) -> Option<String> {
         return None;
     }
     let scope = if app.user_install { "--user" } else { "--system" };
-    let out = Command::new("flatpak")
-        .args(["info", "--show-origin", scope, package(app).ok()?])
-        .output()
-        .ok()?;
+    let out = command::ask(
+        Command::new("flatpak").args(["info", "--show-origin", scope, package(app).ok()?]),
+    )
+    .ok()?;
     let origin = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && !origin.is_empty()).then_some(origin)
 }
 
-/// Installs again what an uninstall removed, or restores AppImage files from the Trash.
-pub fn reinstall(entry: &history::Entry) -> Result<(), Failure> {
+/// Installs again what an uninstall removed, or restores files from the Trash.
+pub fn reinstall(entry: &history::Entry, say: &dyn Fn(&str)) -> Result<(), Failure> {
+    if entry.is_in_trash() {
+        return restore(entry);
+    }
     let names = entry
         .packages
         .iter()
@@ -484,24 +508,14 @@ pub fn reinstall(entry: &history::Entry) -> Result<(), Failure> {
                     names.join(" ")
                 )));
             }
-            let mut cmd = Command::new("pkexec");
             // --no-remove: apt itself stops if that changed since the check.
-            cmd.args([
-                "/usr/bin/env",
-                "DEBIAN_FRONTEND=noninteractive",
-                "/usr/bin/apt-get",
-                "install",
-                "-y",
-                "--no-remove",
-            ])
-                .args(&names);
-            run(&mut cmd, Via::Pkexec)
+            run(apt_as_root(&["install", "-y", "--no-remove"]).args(&names), Via::Pkexec, say)
         }
         Source::Snap => {
             let names = names.map_err(Failure::Error)?;
             let mut cmd = Command::new("pkexec");
             cmd.args(["/usr/bin/snap", "install"]).args(&names);
-            run(&mut cmd, Via::Pkexec)
+            run(&mut cmd, Via::Pkexec, say)
         }
         Source::Flatpak => {
             let names = names.map_err(Failure::Error)?;
@@ -512,20 +526,15 @@ pub fn reinstall(entry: &history::Entry) -> Result<(), Failure> {
                 cmd.arg(valid_name(origin).map_err(Failure::Error)?);
             }
             cmd.args(&names);
-            run(&mut cmd, Via::Plain)
+            run(&mut cmd, Via::Plain, say)
         }
-        Source::AppImage => restore_from_trash(&entry.packages).map_err(Failure::Error),
-        Source::Other => Err(Failure::Error("Can't reinstall this kind of app.".into())),
+        Source::AppImage | Source::Other => Err(Failure::Error("Can't reinstall this kind of app.".into())),
     }
 }
 
 /// Packages apt would remove to install these, from a dry run.
 fn removed_by_install(names: &[String]) -> Result<Vec<String>, String> {
-    let out = Command::new("apt-get")
-        .args(["-s", "install"])
-        .args(names)
-        .env("LC_ALL", "C")
-        .output()
+    let out = command::ask(Command::new("apt-get").args(["-s", "install"]).args(names))
         .map_err(|e| format!("Couldn't run apt-get: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
@@ -547,8 +556,7 @@ pub fn parse_removals(text: &str) -> Vec<String> {
 
 /// Packages apt has no download for ("Candidate: (none)"), e.g. ones installed from a .deb.
 fn not_downloadable(names: &[String]) -> Vec<String> {
-    let Ok(out) = Command::new("apt-cache").arg("policy").args(names).env("LC_ALL", "C").output()
-    else {
+    let Ok(out) = command::ask(Command::new("apt-cache").arg("policy").args(names)) else {
         return Vec::new();
     };
     let text = String::from_utf8_lossy(&out.stdout);
@@ -571,26 +579,58 @@ fn not_downloadable(names: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Moves files back from the Trash to where they were. Uses the newest Trash copy of each.
-fn restore_from_trash(originals: &[String]) -> Result<(), String> {
+/// Moves an entry's files back from the Trash. If only some can be moved, the history
+/// entry keeps the others.
+fn restore(entry: &history::Entry) -> Result<(), Failure> {
     let trash = gtk::glib::user_data_dir().join("Trash");
-    let infos: Vec<(PathBuf, String, String)> = std::fs::read_dir(trash.join("info"))
-        .map_err(|_| "Your Trash is empty or can't be read.".to_string())?
+    let (restored, errors) = restore_from_trash(&trash, &entry.packages, entry.time);
+    if errors.is_empty() {
+        return Ok(());
+    }
+    let message = errors.join("\n");
+    if restored.is_empty() {
+        return Err(Failure::Error(message));
+    }
+    let left = history::Entry {
+        packages: entry.packages.iter().filter(|p| !restored.contains(p)).cloned().collect(),
+        ..entry.clone()
+    };
+    if let Err(e) = history::replace(entry, &left) {
+        eprintln!("Couldn't update the history: {e}");
+    }
+    Err(Failure::Partly { removed: restored, message })
+}
+
+/// Moves files back to where they were. If the Trash has several copies of one, takes the
+/// one trashed closest to `time`. Returns the paths restored, and what went wrong.
+fn restore_from_trash(
+    trash: &std::path::Path,
+    originals: &[String],
+    time: i64,
+) -> (Vec<String>, Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(trash.join("info")) else {
+        return (Vec::new(), vec!["Your Trash is empty or can't be read.".into()]);
+    };
+    let infos: Vec<(PathBuf, String, u64)> = entries
         .flatten()
         .filter_map(|e| {
             let info = e.path();
             let text = std::fs::read_to_string(&info).ok()?;
             let path = text.lines().find_map(|l| l.strip_prefix("Path="))?;
             let path = gtk::glib::Uri::unescape_string(path, None::<&str>)?.to_string();
-            let date = text
+            let away = text
                 .lines()
                 .find_map(|l| l.strip_prefix("DeletionDate="))
-                .unwrap_or("")
-                .to_string();
-            Some((info, path, date))
+                .and_then(|date| {
+                    let local = gtk::glib::TimeZone::local();
+                    gtk::glib::DateTime::from_iso8601(date.trim(), Some(&local)).ok()
+                })
+                .map_or(u64::MAX, |date| date.to_unix().abs_diff(time));
+            Some((info, path, away))
         })
         .collect();
 
+    let mut restored = Vec::new();
     let mut errors = Vec::new();
     for original in originals {
         let target = std::path::Path::new(original);
@@ -598,16 +638,13 @@ fn restore_from_trash(originals: &[String]) -> Result<(), String> {
             errors.push(format!("{}: something is already there", appimage::tilde(target)));
             continue;
         }
-        let newest = infos
-            .iter()
-            .filter(|(_, path, _)| path == original)
-            .max_by(|a, b| a.2.cmp(&b.2));
-        let Some((info, _, _)) = newest else {
+        let closest =
+            infos.iter().filter(|(_, path, _)| path == original).min_by_key(|(_, _, away)| *away);
+        let Some((info, _, _)) = closest else {
             errors.push(format!("{}: not in the Trash any more", appimage::tilde(target)));
             continue;
         };
-        let stem = info.file_stem().unwrap_or_default();
-        let stored = trash.join("files").join(stem);
+        let stored = trash.join("files").join(info.file_stem().unwrap_or_default());
         let moved = target
             .parent()
             .map(std::fs::create_dir_all)
@@ -616,11 +653,12 @@ fn restore_from_trash(originals: &[String]) -> Result<(), String> {
         match moved {
             Ok(()) => {
                 let _ = std::fs::remove_file(info);
+                restored.push(original.clone());
             }
             Err(e) => errors.push(format!("{}: {e}", appimage::tilde(target))),
         }
     }
-    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
+    (restored, errors)
 }
 
 fn apt_preview(pkg: &str) -> Result<Preview, String> {
@@ -629,11 +667,7 @@ fn apt_preview(pkg: &str) -> Result<Preview, String> {
 
 /// One apt dry run for several packages at once.
 fn apt_preview_many(pkgs: &[&str]) -> Result<Preview, String> {
-    let out = Command::new("apt-get")
-        .args(["-s", "remove"])
-        .args(pkgs)
-        .env("LC_ALL", "C")
-        .output()
+    let out = command::ask(Command::new("apt-get").args(["-s", "remove"]).args(pkgs))
         .map_err(|e| format!("Couldn't run apt-get: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
@@ -704,17 +738,24 @@ enum Via {
     Plain,
 }
 
-fn run(cmd: &mut Command, via: Via) -> Result<(), Failure> {
-    let out = cmd
-        .env("LC_ALL", "C")
-        .output()
-        .map_err(|e| Failure::Error(format!("Couldn't start the uninstall: {e}")))?;
-    let output = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    match out.status.code() {
+/// apt-get through pkexec, which clears the environment: so it's set again here. English
+/// output, because the progress texts are read from it.
+pub fn apt_as_root(args: &[&str]) -> Command {
+    let mut cmd = Command::new("pkexec");
+    cmd.args(["/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "LC_ALL=C.UTF-8"])
+        .arg("/usr/bin/apt-get")
+        .args(args);
+    cmd
+}
+
+fn run(cmd: &mut Command, via: Via, say: &dyn Fn(&str)) -> Result<(), Failure> {
+    let (status, output) = command::change(cmd, &|line| {
+        if let Some(text) = command::progress_line(line) {
+            say(&text);
+        }
+    })
+    .map_err(|e| Failure::Error(format!("Couldn't start the command: {e}")))?;
+    match status.code() {
         Some(0) => Ok(()),
         // pkexec: 126 = the user dismissed the password prompt.
         Some(126) if via == Via::Pkexec => Err(Failure::Cancelled),
@@ -792,6 +833,37 @@ mod tests {
         outcome.add(&[&a], Err(Failure::Cancelled), |_, _| true);
         assert!(matches!(outcome.results[0].1, Err(Failure::Cancelled)));
         assert!(outcome.problems.is_empty());
+    }
+
+    #[test]
+    fn restores_the_right_copy_from_the_trash() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("pluck-trash-{}", std::process::id()));
+        let trash = dir.join("Trash");
+        fs::create_dir_all(trash.join("info")).unwrap();
+        let target = dir.join("home/.config/my app").display().to_string();
+        let put = |name: &str, date: &str| {
+            fs::create_dir_all(trash.join("files").join(name)).unwrap();
+            fs::write(trash.join("files").join(name).join("which"), name).unwrap();
+            let path = target.replace(' ', "%20");
+            let info = format!("[Trash Info]\nPath={path}\nDeletionDate={date}\n");
+            fs::write(trash.join("info").join(format!("{name}.trashinfo")), info).unwrap();
+        };
+        put("my app", "2026-12-01T10:00:00");
+        put("my app.2", "2026-12-20T10:00:00");
+        let time = gtk::glib::DateTime::from_local(2026, 12, 1, 10, 0, 5.0).unwrap().to_unix();
+
+        let wanted = [target.clone(), dir.join("never trashed").display().to_string()];
+        let (restored, errors) = restore_from_trash(&trash, &wanted, time);
+        assert_eq!(restored, std::slice::from_ref(&target));
+        assert_eq!(errors.len(), 1);
+        assert_eq!(fs::read_to_string(format!("{target}/which")).unwrap(), "my app");
+        assert!(!trash.join("info/my app.trashinfo").exists());
+
+        // Never overwrites what is there now.
+        let (restored, errors) = restore_from_trash(&trash, &[target], time);
+        assert!(restored.is_empty() && errors[0].contains("already there"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

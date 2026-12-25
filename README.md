@@ -51,7 +51,7 @@ Pluck is built so that it can't.
 - **Search and sort** by name or by size, biggest first. Pluck remembers your choice.
 - **Leftover cleanup.** After an uninstall, Pluck offers to move the app's settings and
   caches to the Trash. It only suggests folders whose name matches the app exactly, never
-  folders that other apps share, and shows how much space the checked items free. The leftovers button finds what earlier
+  folders that other apps share, and shows how much space the checked items free. Open an item to see what is in it. The leftovers button finds what earlier
   uninstalls left behind, including settings of removed apt packages and data of
   removed Flatpaks and snaps.
 - **Free up space.** Pluck also finds what piles up without you noticing: packages apt
@@ -60,13 +60,13 @@ Pluck is built so that it can't.
   and each is checked again right before removal: anything that changed is kept.
 - **Remove several apps at once.** Pick them, review one combined preview, and enter
   your password at most once for apt apps and once for snaps.
-- **History.** Every uninstall is recorded. Reinstall apt, Snap and Flatpak apps from
-  it, or bring an AppImage back from the Trash. If reinstalling an apt app would remove
+- **History.** Every uninstall and cleanup is recorded. Reinstall apt, Snap and Flatpak apps from
+  it, or bring AppImages and cleaned-up files back from the Trash. If reinstalling an apt app would remove
   something else, Pluck stops and tells you.
 
 <p align="center">
   <img src="docs/images/cleanup.png" width="420" alt="Clean Up After These Apps? Four settings and cache folders, each with its size, checked to move to the Trash">
-  <img src="docs/images/history.png" width="420" alt="Uninstall History with two AppImages, each with a Restore button">
+  <img src="docs/images/history.png" width="420" alt="History with a cleanup and two AppImages, each with a Restore button">
 </p>
 
 <p align="center">
@@ -128,9 +128,12 @@ your system, for bug reports.
 
 ### Testing real uninstalls
 
-`tests/make-test-deb.sh` builds two harmless packages that install nothing but a
-launcher, so you can try a real apt uninstall and the unused-package cleanup without
-risking an app you use. The script explains how to install them.
+`sh tests/uninstall-test.sh` uninstalls, cleans up and reinstalls test packages with the
+real apt and dpkg, on a private package database. Your system isn't touched, and it
+needs no root, only `dpkg-dev`.
+
+To try it in the app itself, `tests/make-test-deb.sh` builds two harmless packages
+that install nothing but a launcher. The script explains how to install them.
 
 ## Help and feedback
 

@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.4.0 (2026-12-25)
+
+### Added
+
+- **Cleanups are in the history too,** with a Restore button that moves the files back
+  from the Trash, and a record of what was removed for good.
+- **See inside each cleanup item:** every package, old snap version and runtime with its
+  size, and a button that shows a leftover folder in Files.
+- **Live progress.** Pluck shows what is being removed right now, and says so when
+  something takes long.
+
+### Changed
+
+- **A package manager that hangs can't freeze Pluck.** Looking things up stops after 30
+  seconds. Removals are never cut off, because that could break the system.
+- **Restoring takes the right copy** when the Trash holds several of the same file, and
+  if only part can be restored, the history keeps the rest.
+
+### Fixed
+
+- **The history file survives crashes and damage.** Lines Pluck can't read are kept
+  instead of dropped, and one damaged character no longer hides the whole history.
+- **An uninstall that half fails is recorded.** If the app is gone but something went
+  wrong, it's in the history and you see the error.
+
+### For contributors
+
+- `tests/uninstall-test.sh` runs real apt uninstalls, cleanups and reinstalls on a
+  private package database, without root. Every change is tested with it.
+
 ## 0.3.2 (2026-12-25)
 
 ### Changed

@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 use gtk::glib;
 
 use crate::appimage;
+use crate::command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -296,7 +297,7 @@ fn dpkg_owners(paths: &[PathBuf]) -> HashMap<PathBuf, String> {
         return map;
     }
     // Paths dpkg doesn't know go to stderr and make the exit code 1; that's expected.
-    let Ok(out) = Command::new("dpkg-query").arg("-S").args(paths).output() else {
+    let Ok(out) = command::ask(Command::new("dpkg-query").arg("-S").args(paths)) else {
         return map;
     };
     for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -311,15 +312,22 @@ fn dpkg_owners(paths: &[PathBuf]) -> HashMap<PathBuf, String> {
     map
 }
 
-/// This system's main architecture, e.g. "amd64". Empty if dpkg can't say.
+/// This system's main architecture, e.g. "amd64".
 fn native_arch() -> &'static str {
     static ARCH: OnceLock<String> = OnceLock::new();
     ARCH.get_or_init(|| {
-        Command::new("dpkg")
-            .arg("--print-architecture")
-            .output()
+        command::ask(Command::new("dpkg").arg("--print-architecture"))
+            .ok()
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-            .unwrap_or_default()
+            .filter(|arch| !arch.is_empty())
+            .unwrap_or_else(|| {
+                match std::env::consts::ARCH {
+                    "x86_64" => "amd64",
+                    "aarch64" => "arm64",
+                    other => other,
+                }
+                .into()
+            })
     })
 }
 
@@ -347,7 +355,9 @@ pub struct DebInfo {
 /// Every apt package dpkg has files or settings of. Named the way apt prints them:
 /// "libc6", or "libc6:i386" for another architecture.
 pub fn dpkg_status() -> HashMap<String, DebInfo> {
-    let text = fs::read_to_string("/var/lib/dpkg/status").unwrap_or_default();
+    // dpkg's own variable for using another database; the uninstall tests set it.
+    let dir = std::env::var_os("DPKG_ADMINDIR").unwrap_or_else(|| "/var/lib/dpkg".into());
+    let text = fs::read_to_string(Path::new(&dir).join("status")).unwrap_or_default();
     parse_dpkg_status(&text, native_arch())
 }
 
@@ -383,10 +393,9 @@ fn parse_dpkg_status(text: &str, native: &str) -> HashMap<String, DebInfo> {
 
 /// Flatpak app ID → installed size in bytes.
 fn flatpak_sizes() -> HashMap<String, u64> {
-    let Ok(out) = Command::new("flatpak")
-        .args(["list", "--app", "--columns=application,size"])
-        .output()
-    else {
+    let Ok(out) = command::ask(
+        Command::new("flatpak").args(["list", "--app", "--columns=application,size"]),
+    ) else {
         return HashMap::new();
     };
     String::from_utf8_lossy(&out.stdout)

@@ -1,13 +1,18 @@
 mod appimage;
+mod command;
 mod history;
 mod leftovers;
 mod remove;
 mod scan;
 mod settings;
+#[cfg(test)]
+mod system_tests;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -26,6 +31,67 @@ fn spinner(size: i32) -> gtk::Spinner {
         .height_request(size)
         .halign(gtk::Align::Center)
         .build()
+}
+
+/// A dialog that shows what is happening while a worker thread works.
+struct Progress {
+    dialog: adw::AlertDialog,
+    status: Arc<Mutex<String>>,
+    done: Rc<Cell<bool>>,
+}
+
+impl Progress {
+    /// Shows `body` until the work has something to say.
+    fn show(parent: &impl IsA<gtk::Widget>, heading: &str, body: &str) -> Self {
+        let dialog = adw::AlertDialog::builder()
+            .heading(heading)
+            .body(body)
+            .extra_child(&spinner(32))
+            .can_close(false)
+            .build();
+        dialog.present(Some(parent));
+        let progress =
+            Progress { dialog, status: Arc::default(), done: Rc::new(Cell::new(false)) };
+
+        // The worker can't touch widgets, so look at what it said a few times a second.
+        let started = std::time::Instant::now();
+        let (dialog, status, done) =
+            (progress.dialog.downgrade(), progress.status.clone(), progress.done.clone());
+        let body = body.to_string();
+        glib::timeout_add_local(Duration::from_millis(200), move || {
+            let Some(dialog) = dialog.upgrade().filter(|_| !done.get()) else {
+                return glib::ControlFlow::Break;
+            };
+            let said = status.lock().map(|s| s.clone()).unwrap_or_default();
+            let mut text = if said.is_empty() { body.clone() } else { format!("{said}…") };
+            if started.elapsed() > Duration::from_secs(60) {
+                text.push_str(
+                    "\n\nThis is taking a while, but it's still working. Don't turn off the \
+                     computer.",
+                );
+            }
+            if dialog.body() != text {
+                dialog.set_body(&text);
+            }
+            glib::ControlFlow::Continue
+        });
+        progress
+    }
+
+    /// For the worker: what is happening now.
+    fn say(&self) -> impl Fn(&str) + Send + 'static {
+        let status = self.status.clone();
+        move |text| {
+            if let Ok(mut status) = status.lock() {
+                *status = text.to_string();
+            }
+        }
+    }
+
+    fn close(self) {
+        self.done.set(true);
+        self.dialog.force_close();
+    }
 }
 
 fn main() -> glib::ExitCode {
@@ -170,7 +236,7 @@ fn build_window(app: &adw::Application) {
     header.pack_start(&leftovers_button);
     let history_button = gtk::Button::builder()
         .icon_name("document-open-recent-symbolic")
-        .tooltip_text("Uninstall history")
+        .tooltip_text("History")
         .build();
     header.pack_start(&history_button);
 
@@ -554,17 +620,16 @@ fn start_batch_uninstall(ui: &Rc<Ui>, apps: Vec<AppEntry>) {
             return;
         }
 
-        let progress = adw::AlertDialog::builder()
-            .heading(format!("Uninstalling {} Apps…", plan.items.len()))
-            .body("Enter your password if asked.")
-            .extra_child(&spinner(32))
-            .can_close(false)
-            .build();
-        progress.present(Some(&ui.window));
+        let progress = Progress::show(
+            &ui.window,
+            &format!("Uninstalling {} Apps…", plan.items.len()),
+            "Enter your password if asked.",
+        );
+        let say = progress.say();
         let (plan, outcome, origins) = gio::spawn_blocking(move || {
             let origins: Vec<Option<String>> =
                 plan.items.iter().map(|(app, _)| remove::flatpak_origin(app)).collect();
-            let outcome = remove::uninstall_batch(&plan);
+            let outcome = remove::uninstall_batch(&plan, &say);
             (plan, outcome, origins)
         })
         .await
@@ -578,14 +643,23 @@ fn start_batch_uninstall(ui: &Rc<Ui>, apps: Vec<AppEntry>) {
                 Vec::new(),
             )
         });
-        progress.force_close();
+        progress.close();
 
         let mut removed = Vec::new();
         let mut failed = Vec::new();
         let mut cancelled = Vec::new();
         for (app, result) in outcome.results {
             let index = plan.items.iter().position(|(a, _)| app_key(a) == app_key(&app));
-            let packages = index.map(|i| plan.items[i].1.packages.clone()).unwrap_or_default();
+            let mut packages =
+                index.map(|i| plan.items[i].1.packages.clone()).unwrap_or_default();
+            let result = match result {
+                Err(remove::Failure::Partly { removed, message }) => {
+                    packages = removed;
+                    failed.push(format!("{}: {message}", app.name));
+                    Ok(())
+                }
+                other => other,
+            };
             match result {
                 Ok(()) => {
                     let origin = index.and_then(|i| origins.get(i).cloned().flatten());
@@ -602,7 +676,9 @@ fn start_batch_uninstall(ui: &Rc<Ui>, apps: Vec<AppEntry>) {
                     removed.push((app, packages));
                 }
                 Err(remove::Failure::Cancelled) => cancelled.push(app.name),
-                Err(remove::Failure::Error(msg)) => failed.push(format!("{}: {msg}", app.name)),
+                Err(
+                    remove::Failure::Error(msg) | remove::Failure::Partly { message: msg, .. },
+                ) => failed.push(format!("{}: {msg}", app.name)),
             }
         }
 
@@ -778,13 +854,12 @@ fn start_uninstall(ui: &Rc<Ui>, app: AppEntry) {
             return;
         }
 
-        let progress = adw::AlertDialog::builder()
-            .heading(format!("Uninstalling {}…", app.name))
-            .body("Enter your password if asked.")
-            .extra_child(&spinner(32))
-            .can_close(false)
-            .build();
-        progress.present(Some(&ui.window));
+        let progress = Progress::show(
+            &ui.window,
+            &format!("Uninstalling {}…", app.name),
+            "Enter your password if asked.",
+        );
+        let say = progress.say();
 
         let (result, origin) = gio::spawn_blocking({
             let app = app.clone();
@@ -792,21 +867,31 @@ fn start_uninstall(ui: &Rc<Ui>, app: AppEntry) {
             move || {
                 // Ask before removing: afterwards Flatpak no longer knows where it came from.
                 let origin = remove::flatpak_origin(&app);
-                (remove::uninstall(&app, &expected), origin)
+                (remove::uninstall(&app, &expected, &say), origin)
             }
         })
         .await
         .unwrap_or_else(|_| {
             (Err(remove::Failure::Error("The uninstall crashed.".into())), None)
         });
-        progress.force_close();
+        progress.close();
 
+        let mut removed = preview.packages.clone();
+        let result = match result {
+            // Gone, so it belongs in the history, but say what went wrong.
+            Err(remove::Failure::Partly { removed: gone, message }) => {
+                removed = gone;
+                show_error(&ui, &format!("Problems Uninstalling {}", app.name), &message).await;
+                Ok(())
+            }
+            other => other,
+        };
         match result {
             Ok(()) => {
                 let entry = history::Entry::new(
                     app.source,
                     &app.name,
-                    preview.packages.clone(),
+                    removed.clone(),
                     app.user_install,
                     origin,
                 );
@@ -822,7 +907,6 @@ fn start_uninstall(ui: &Rc<Ui>, app: AppEntry) {
 
                 let found = gio::spawn_blocking({
                     let app = app.clone();
-                    let removed = preview.packages.clone();
                     move || leftovers::after_uninstall(&app, &removed)
                 })
                 .await
@@ -840,7 +924,7 @@ fn start_uninstall(ui: &Rc<Ui>, app: AppEntry) {
             Err(remove::Failure::Cancelled) => {
                 ui.toasts.add_toast(adw::Toast::new("Uninstall cancelled"));
             }
-            Err(remove::Failure::Error(msg)) => {
+            Err(remove::Failure::Error(msg) | remove::Failure::Partly { message: msg, .. }) => {
                 show_error(&ui, &format!("Couldn't Uninstall {}", app.name), &msg).await;
                 // Part of it may have gone; show the real state.
                 load_apps(&ui);
@@ -933,11 +1017,11 @@ async fn confirm(ui: &Ui, app: &AppEntry, preview: &remove::Preview) -> bool {
     dialog.choose_future(Some(&ui.window)).await == "uninstall"
 }
 
-/// Lists past uninstalls, each with a button to get the app back.
+/// Lists past uninstalls and cleanups, each with a button to get things back.
 fn show_history(ui: &Rc<Ui>) {
     let entries = history::load();
     let dialog = adw::Dialog::builder()
-        .title("Uninstall History")
+        .title("History")
         .content_width(560)
         .content_height(520)
         .build();
@@ -948,8 +1032,11 @@ fn show_history(ui: &Rc<Ui>) {
         toolbar.set_content(Some(
             &adw::StatusPage::builder()
                 .icon_name("document-open-recent-symbolic")
-                .title("Nothing Uninstalled Yet")
-                .description("Apps you uninstall here are listed so you can get them back.")
+                .title("Nothing Removed Yet")
+                .description(
+                    "Apps you uninstall and leftovers you clean up are listed here, so you \
+                     can get them back.",
+                )
                 .build(),
         ));
     } else {
@@ -959,22 +1046,40 @@ fn show_history(ui: &Rc<Ui>) {
             .css_classes(["boxed-list"])
             .build();
         for entry in entries {
-            let what = match entry.source {
-                Source::AppImage => appimage::tilde(std::path::Path::new(&entry.packages[0])),
-                _ if entry.packages.len() > 3 => format!(
-                    "{} and {} more",
-                    entry.packages[..2].join(", "),
-                    entry.packages.len() - 2
-                ),
-                _ => entry.packages.join(", "),
+            let names: Vec<String> = if entry.is_in_trash() {
+                entry.packages.iter().map(|p| appimage::tilde(std::path::Path::new(p))).collect()
+            } else {
+                entry.packages.clone()
             };
+            let short = |names: &[String]| match names {
+                [a, b, _, _, ..] => format!("{a}, {b} and {} more", names.len() - 2),
+                _ => names.join(", "),
+            };
+            let mut what = Vec::new();
+            if entry.source == Source::AppImage {
+                what.extend(names.first().cloned());
+            } else if !names.is_empty() {
+                what.push(short(&names));
+            }
+            if !entry.gone.is_empty() {
+                what.push(format!("Removed for good: {}", short(&entry.gone)));
+            }
             let row = adw::ActionRow::builder()
                 .title(&entry.name)
-                .subtitle(format!("{} · {what} · {}", entry.source.label(), entry.when()))
+                .subtitle(format!("{} · {} · {}", entry.label(), what.join(" · "), entry.when()))
                 .use_markup(false)
                 .build();
+            // The whole list, when the row shows only part of it.
+            let all: Vec<&str> =
+                names.iter().chain(&entry.gone).map(String::as_str).collect();
+            row.set_tooltip_text(Some(&all.join("\n")));
+            list.append(&row);
+            // What was removed for good can't come back.
+            if entry.packages.is_empty() {
+                continue;
+            }
             let button = gtk::Button::builder()
-                .label(if entry.source == Source::AppImage { "Restore" } else { "Reinstall" })
+                .label(if entry.is_in_trash() { "Restore" } else { "Reinstall" })
                 .valign(gtk::Align::Center)
                 .build();
             button.connect_clicked({
@@ -983,7 +1088,6 @@ fn show_history(ui: &Rc<Ui>) {
                 move |_| reinstall(&ui, &dialog, entry.clone())
             });
             row.add_suffix(&button);
-            list.append(&row);
         }
         toolbar.set_content(Some(
             &gtk::ScrolledWindow::builder()
@@ -1008,38 +1112,45 @@ fn reinstall(ui: &Rc<Ui>, history_dialog: &adw::Dialog, entry: history::Entry) {
     let ui = ui.clone();
     let history_dialog = history_dialog.clone();
     glib::spawn_future_local(async move {
-        let restoring = entry.source == Source::AppImage;
-        let progress = adw::AlertDialog::builder()
-            .heading(format!(
-                "{} {}…",
-                if restoring { "Restoring" } else { "Reinstalling" },
-                entry.name
-            ))
-            .body(if restoring {
-                "Moving its files back from the Trash."
+        let restoring = entry.is_in_trash();
+        let progress = Progress::show(
+            &history_dialog,
+            &format!("{} {}…", if restoring { "Restoring" } else { "Reinstalling" }, entry.name),
+            if restoring {
+                "Moving files back from the Trash."
             } else {
                 "Downloading and installing. Enter your password if asked."
-            })
-            .extra_child(&spinner(32))
-            .can_close(false)
-            .build();
-        progress.present(Some(&history_dialog));
+            },
+        );
+        let say = progress.say();
 
         let result = gio::spawn_blocking({
             let entry = entry.clone();
-            move || remove::reinstall(&entry)
+            move || remove::reinstall(&entry, &say)
         })
         .await
         .unwrap_or_else(|_| Err(remove::Failure::Error("The reinstall crashed.".into())));
-        progress.force_close();
+        progress.close();
 
         match result {
             Ok(()) => {
-                if let Err(e) = history::remove(&entry) {
-                    eprintln!("Couldn't update uninstall history: {e}");
+                // Keep the record of what was removed for good.
+                let saved = if entry.gone.is_empty() {
+                    history::remove(&entry)
+                } else {
+                    let left = history::Entry { packages: Vec::new(), ..entry.clone() };
+                    history::replace(&entry, &left)
+                };
+                if let Err(e) = saved {
+                    eprintln!("Couldn't update the history: {e}");
                 }
                 history_dialog.close();
-                ui.toasts.add_toast(adw::Toast::new(&format!("{} is back", entry.name)));
+                let n = entry.packages.len();
+                ui.toasts.add_toast(adw::Toast::new(&if entry.cleanup {
+                    format!("{n} item{} restored", if n == 1 { "" } else { "s" })
+                } else {
+                    format!("{} is back", entry.name)
+                }));
                 load_apps(&ui);
                 if entry.source == Source::Snap {
                     show_error(
@@ -1056,7 +1167,23 @@ fn reinstall(ui: &Rc<Ui>, history_dialog: &adw::Dialog, entry: history::Entry) {
                 ui.toasts.add_toast(adw::Toast::new("Reinstall cancelled"));
             }
             Err(remove::Failure::Error(msg)) => {
-                show_error(&ui, &format!("Couldn't Reinstall {}", entry.name), &msg).await;
+                let what = if restoring { "Restore" } else { "Reinstall" };
+                show_error(&ui, &format!("Couldn't {what} {}", entry.name), &msg).await;
+            }
+            Err(remove::Failure::Partly { removed, message }) => {
+                // The history entry now holds only the rest.
+                history_dialog.close();
+                load_apps(&ui);
+                let back: Vec<String> = removed
+                    .iter()
+                    .map(|p| appimage::tilde(std::path::Path::new(p)))
+                    .collect();
+                show_error(
+                    &ui,
+                    "Only Partly Restored",
+                    &format!("Restored: {}\n\nNot restored:\n{message}", back.join(", ")),
+                )
+                .await;
             }
         }
     });
@@ -1104,14 +1231,39 @@ async fn offer_cleanup(ui: &Ui, heading: &str, intro: &str, items: Vec<leftovers
         } else {
             item.reason.clone()
         };
-        let row = adw::ActionRow::builder()
-            .title(item.title())
-            .subtitle(subtitle)
-            .use_markup(false)
-            .activatable_widget(&check)
-            .build();
-        row.add_prefix(&check);
-        list.append(&row);
+        if item.details.is_empty() {
+            let row = adw::ActionRow::builder()
+                .title(item.title())
+                .subtitle(subtitle)
+                .use_markup(false)
+                .activatable_widget(&check)
+                .build();
+            row.add_prefix(&check);
+            if let leftovers::Kind::Path(path) = &item.kind {
+                row.add_suffix(&show_in_files_button(ui, path));
+            }
+            list.append(&row);
+        } else {
+            // Stands for several things: click the row to see each one.
+            let row = adw::ExpanderRow::builder()
+                .title(item.title())
+                .subtitle(subtitle)
+                .use_markup(false)
+                .build();
+            row.add_prefix(&check);
+            for (name, size) in &item.details {
+                let detail =
+                    adw::ActionRow::builder().title(name).use_markup(false).build();
+                if *size > 0 {
+                    let size = gtk::Label::new(Some(&glib::format_size(*size)));
+                    size.add_css_class("dim-label");
+                    detail.add_suffix(&size);
+                }
+                row.add_row(&detail);
+            }
+            list.append(&row);
+        }
+        check.update_property(&[gtk::accessible::Property::Label(&item.title())]);
         checks.push(check);
     }
     // The total follows the checkboxes, and "Clean Up" needs something checked.
@@ -1161,30 +1313,57 @@ async fn offer_cleanup(ui: &Ui, heading: &str, intro: &str, items: Vec<leftovers
         .map(|(item, _)| item.clone())
         .collect();
 
-    let progress = adw::AlertDialog::builder()
-        .heading("Cleaning Up…")
-        .extra_child(&spinner(32))
-        .can_close(false)
-        .build();
-    if chosen.iter().any(|i| i.needs_password()) {
-        progress.set_body("Enter your password if asked.");
-    }
-    progress.present(Some(&ui.window));
+    let needs_password = chosen.iter().any(|i| i.needs_password());
+    let progress = Progress::show(
+        &ui.window,
+        "Cleaning Up…",
+        if needs_password { "Enter your password if asked." } else { "" },
+    );
+    let say = progress.say();
     let count = chosen.len();
-    let result = gio::spawn_blocking(move || leftovers::clean(&chosen))
+    let name = leftovers::cleanup_name(&chosen);
+    let done = gio::spawn_blocking(move || leftovers::clean(&chosen, &say))
         .await
-        .unwrap_or_else(|_| Err(vec!["The cleanup crashed.".into()]));
-    progress.force_close();
+        .unwrap_or_else(|_| leftovers::Cleaned {
+            errors: vec!["The cleanup crashed. Look in the Trash for what was moved.".into()],
+            ..Default::default()
+        });
+    progress.close();
 
-    match result {
-        Ok(()) => ui.toasts.add_toast(adw::Toast::new(&format!(
-            "Cleaned up {count} item{}",
-            if count == 1 { "" } else { "s" }
-        ))),
-        Err(errors) => {
-            show_error(ui, "Some Items Weren't Cleaned Up", &errors.join("\n")).await;
+    if !done.trashed.is_empty() || !done.gone.is_empty() {
+        let entry = history::Entry::cleanup(&name, done.trashed, done.gone);
+        if let Err(e) = history::add(&entry) {
+            eprintln!("Couldn't save the cleanup to the history: {e}");
         }
     }
+    if done.errors.is_empty() {
+        ui.toasts.add_toast(adw::Toast::new(&format!(
+            "Cleaned up {count} item{}",
+            if count == 1 { "" } else { "s" }
+        )));
+    } else {
+        show_error(ui, "Some Items Weren't Cleaned Up", &done.errors.join("\n")).await;
+    }
+}
+
+/// Opens the file manager with a leftover selected, to look inside before deciding.
+fn show_in_files_button(ui: &Ui, path: &std::path::Path) -> gtk::Button {
+    let button = gtk::Button::builder()
+        .icon_name("folder-open-symbolic")
+        .tooltip_text("Show in Files")
+        .valign(gtk::Align::Center)
+        .css_classes(["flat"])
+        .build();
+    let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(path)));
+    let window = ui.window.clone();
+    button.connect_clicked(move |_| {
+        launcher.open_containing_folder(Some(&window), gio::Cancellable::NONE, |result| {
+            if let Err(e) = result {
+                eprintln!("Couldn't open the file manager: {e}");
+            }
+        });
+    });
+    button
 }
 
 async fn show_error(ui: &Ui, heading: &str, body: &str) {

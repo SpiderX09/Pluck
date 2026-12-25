@@ -38,6 +38,8 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Test and build the .deb
         run: bash packaging/build-deb.sh
+      - name: Uninstall, clean up and reinstall for real, on a private package database
+        run: sh tests/uninstall-test.sh
       - name: Install the .deb and run it
         run: |
           DEBIAN_FRONTEND=noninteractive apt-get install -y ./dist/pluck_*.deb

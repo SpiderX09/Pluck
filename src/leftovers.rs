@@ -11,14 +11,14 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 
 use crate::appimage;
+use crate::command;
 use crate::remove;
 use crate::scan::{self, AppEntry, Source};
 
@@ -47,6 +47,8 @@ pub struct Leftover {
     pub reason: String,
     /// Strong evidence: start with the box checked.
     pub suggested: bool,
+    /// For items that stand for several things: each one, with its size (0 if unknown).
+    pub details: Vec<(String, u64)>,
 }
 
 impl Leftover {
@@ -176,11 +178,7 @@ pub fn after_uninstall(app: &AppEntry, removed: &[String]) -> Vec<Leftover> {
     if app.source == Source::Flatpak
         && let Some(id) = &app.package
     {
-        // The same app can be installed twice, for the user and system-wide, and both
-        // use one data folder. Kept too if Flatpak can't be asked.
-        if installed_flatpaks().is_some_and(|ids| !ids.contains(id)) {
-            found.extend(flatpak_data(&app.name, id));
-        }
+        found.extend(flatpak_data(&app.name, id, installed_flatpaks().as_ref()));
         found.extend(flatpak_unused_item(&app.name, app.user_install));
     }
     if app.source == Source::Apt {
@@ -277,7 +275,13 @@ fn search_home(app: &str, names: &Names, installed: &HashSet<String>) -> Vec<Lef
     found
 }
 
-fn flatpak_data(app: &str, id: &str) -> Vec<Leftover> {
+/// The data folder of an app that was just removed. The same app can be installed twice,
+/// for the user and system-wide, and both use one folder: then it stays. It stays too if
+/// Flatpak can't be asked (None).
+fn flatpak_data(app: &str, id: &str, installed: Option<&HashSet<String>>) -> Vec<Leftover> {
+    if installed.is_none_or(|ids| ids.contains(id)) {
+        return Vec::new();
+    }
     let path = glib::home_dir().join(".var/app").join(id);
     if path.symlink_metadata().is_ok() {
         vec![path_leftover(app, path, "The app's Flatpak data folder", true)]
@@ -293,6 +297,7 @@ fn apt_purge(app: &str, pkg: &str) -> Leftover {
         size: 0,
         reason: "Config files in /etc, removed for good with “apt purge”. Needs your password".into(),
         suggested: false,
+        details: Vec::new(),
     }
 }
 
@@ -311,24 +316,19 @@ fn autoremove_item(app: &str) -> Option<Leftover> {
     {
         return None;
     }
-    let size = pkgs
+    let details: Vec<(String, u64)> = pkgs
         .iter()
-        .filter_map(|p| debs.get(p))
-        .map(|i| i.size_kib * 1024)
-        .sum();
-    let mut examples = pkgs.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
-    if pkgs.len() > 4 {
-        examples.push_str(", …");
-    }
+        .map(|p| (p.clone(), debs.get(p).map_or(0, |i| i.size_kib * 1024)))
+        .collect();
     Some(Leftover {
         kind: Kind::AptAutoremove(pkgs),
         app: app.to_string(),
-        size,
-        reason: format!(
-            "Installed only to support other apps, and nothing needs them now ({examples}). \
-             Removed like “apt autoremove”. Needs your password"
-        ),
+        size: total(&details),
+        reason: "Installed only to support other apps, and nothing needs them now. \
+                 Removed like “apt autoremove”. Needs your password"
+            .into(),
         suggested: false,
+        details,
     })
 }
 
@@ -339,7 +339,7 @@ fn installed_flatpaks() -> Option<HashSet<String>> {
 
 /// Names of installed snaps, or None if snap can't be asked.
 pub fn installed_snaps() -> Option<HashSet<String>> {
-    let out = Command::new("snap").arg("list").env("LC_ALL", "C").output().ok()?;
+    let out = command::ask(Command::new("snap").arg("list")).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -361,16 +361,13 @@ fn parse_snap_names(text: &str) -> Option<HashSet<String>> {
 
 /// Old versions of snaps, which Snap keeps so it can go back after an update.
 fn old_snap_revisions() -> Vec<(String, String)> {
-    let Some(out) = Command::new("snap")
-        .args(["list", "--all"])
-        .env("LC_ALL", "C")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-    else {
-        return Vec::new();
-    };
-    parse_snap_list(&String::from_utf8_lossy(&out.stdout))
+    all_snap_revisions().unwrap_or_default()
+}
+
+/// The same, but None if Snap can't be asked.
+fn all_snap_revisions() -> Option<Vec<(String, String)>> {
+    let out = command::ask(Command::new("snap").args(["list", "--all"])).ok()?;
+    out.status.success().then(|| parse_snap_list(&String::from_utf8_lossy(&out.stdout)))
 }
 
 /// (name, revision) of every "disabled" row of `snap list --all`.
@@ -394,43 +391,43 @@ fn snap_revisions_item(app: &str) -> Option<Leftover> {
     if revs.is_empty() {
         return None;
     }
-    let size = revs
+    let details: Vec<(String, u64)> = revs
         .iter()
-        .filter_map(|(name, rev)| fs::metadata(format!("/var/lib/snapd/snaps/{name}_{rev}.snap")).ok())
-        .map(|m| m.len())
-        .sum();
-    let mut names: Vec<&str> = revs.iter().map(|(n, _)| n.as_str()).collect();
-    names.dedup();
+        .map(|(name, rev)| {
+            let file = fs::metadata(format!("/var/lib/snapd/snaps/{name}_{rev}.snap"));
+            (snap_revision_text(name, rev), file.map_or(0, |m| m.len()))
+        })
+        .collect();
     Some(Leftover {
-        kind: Kind::SnapRevisions(revs.clone()),
+        kind: Kind::SnapRevisions(revs),
         app: app.to_string(),
-        size,
-        reason: format!(
-            "Copies Snap keeps of the versions before the last update ({}). The versions \
-             you use stay; you just can't go back with “snap revert”. Needs your password",
-            examples(&names)
-        ),
+        size: total(&details),
+        reason: "Copies Snap keeps of the versions before the last update. The versions \
+                 you use stay; you just can't go back with “snap revert”. Needs your password"
+            .into(),
         suggested: false,
+        details,
     })
+}
+
+fn snap_revision_text(name: &str, revision: &str) -> String {
+    format!("{name}, revision {revision}")
+}
+
+fn total(details: &[(String, u64)]) -> u64 {
+    details.iter().map(|(_, size)| size).sum()
 }
 
 /// Runtimes Flatpak itself says no installed app uses, as "id/branch". Flatpak has no
 /// dry run for this, so this asks it to uninstall them and answers "no" at its prompt.
 fn flatpak_unused(user: bool) -> Vec<String> {
-    let Ok(mut child) = Command::new("flatpak")
-        .args(["uninstall", "--unused", if user { "--user" } else { "--system" }])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+    let scope = if user { "--user" } else { "--system" };
+    let Ok(out) = command::ask_with_input(
+        Command::new("flatpak").args(["uninstall", "--unused", scope]),
+        "n\n",
+    ) else {
         return Vec::new();
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(b"n\n");
-    }
-    let Ok(out) = child.wait_with_output() else { return Vec::new() };
     parse_flatpak_unused(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -477,39 +474,27 @@ fn flatpak_unused_item(app: &str, user: bool) -> Option<Leftover> {
             sizes.insert(format!("{id}/{branch}"), scan::parse_size(size).unwrap_or(0));
         }
     }
-    let size = refs.iter().filter_map(|r| sizes.get(r)).sum();
-    let mut ids: Vec<&str> = refs.iter().map(|r| r.split('/').next().unwrap_or(r)).collect();
-    ids.dedup();
+    let details: Vec<(String, u64)> = refs
+        .iter()
+        .map(|r| (r.replacen('/', ", version ", 1), sizes.get(r).copied().unwrap_or(0)))
+        .collect();
     Some(Leftover {
-        kind: Kind::FlatpakUnused { user, refs: refs.clone() },
+        kind: Kind::FlatpakUnused { user, refs },
         app: app.to_string(),
-        size,
+        size: total(&details),
         reason: format!(
-            "Shared parts Flatpak apps run on, which no installed app needs now ({}). \
+            "Shared parts Flatpak apps run on, which no installed app needs now. \
              Removed like “flatpak uninstall --unused”{}",
-            examples(&ids),
             if user { "" } else { ". Needs your password" }
         ),
         suggested: false,
+        details,
     })
-}
-
-/// "a, b, c, d, …": the first four, for reasons.
-fn examples(names: &[&str]) -> String {
-    let mut text = names.iter().take(4).copied().collect::<Vec<_>>().join(", ");
-    if names.len() > 4 {
-        text.push_str(", …");
-    }
-    text
 }
 
 /// Package names an apt-get dry run would remove or purge.
 fn apt_simulate(args: &[&str]) -> Result<Vec<String>, String> {
-    let out = Command::new("apt-get")
-        .arg("-s")
-        .args(args)
-        .env("LC_ALL", "C")
-        .output()
+    let out = command::ask(Command::new("apt-get").arg("-s").args(args))
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
@@ -524,6 +509,7 @@ fn path_leftover(app: &str, path: PathBuf, reason: &str, suggested: bool) -> Lef
         app: app.to_string(),
         reason: reason.to_string(),
         suggested,
+        details: Vec::new(),
     }
 }
 
@@ -552,9 +538,22 @@ fn dedupe(items: Vec<Leftover>) -> Vec<Leftover> {
     out
 }
 
-/// Moves the chosen files to the Trash and purges the chosen packages.
-/// Returns one message per item that failed.
-pub fn clean(items: &[Leftover]) -> Result<(), Vec<String>> {
+/// What a cleanup really did.
+#[derive(Debug, Default)]
+pub struct Cleaned {
+    /// Original paths of what went to the Trash.
+    pub trashed: Vec<String>,
+    /// What was removed for good, for display.
+    pub gone: Vec<String>,
+    /// One message for each thing that failed or was kept.
+    pub errors: Vec<String>,
+}
+
+/// Moves the chosen files to the Trash and removes the chosen packages. `say` gets short
+/// texts about what is happening.
+pub fn clean(items: &[Leftover], say: &dyn Fn(&str)) -> Cleaned {
+    let mut trashed = Vec::new();
+    let mut gone = Vec::new();
     let mut errors = Vec::new();
     let mut purge = Vec::new();
     // Look again: an app may have been installed since the list was made.
@@ -570,8 +569,13 @@ pub fn clean(items: &[Leftover]) -> Result<(), Vec<String>> {
                         "{}: an installed app may be using it now, so it was kept",
                         appimage::tilde(path)
                     ));
-                } else if let Err(e) = gio::File::for_path(path).trash(None::<&gio::Cancellable>) {
-                    errors.push(format!("{}: {}", appimage::tilde(path), e.message()));
+                } else {
+                    match gio::File::for_path(path).trash(None::<&gio::Cancellable>) {
+                        Ok(()) => trashed.push(path.display().to_string()),
+                        Err(e) => {
+                            errors.push(format!("{}: {}", appimage::tilde(path), e.message()));
+                        }
+                    }
                 }
             }
             Kind::AptPurge(pkg) => {
@@ -589,8 +593,18 @@ pub fn clean(items: &[Leftover]) -> Result<(), Vec<String>> {
                 if still.len() < revs.len() {
                     errors.push("Some old snap versions changed since you looked and were kept".into());
                 }
-                if let Err(e) = remove_snap_revisions(&still) {
+                say("Removing old snap versions");
+                if let Err(e) = remove_snap_revisions(&still, say) {
                     errors.push(e);
+                }
+                // One of several may have failed: ask Snap what is left.
+                if let Some(left) = all_snap_revisions() {
+                    gone.extend(
+                        still
+                            .iter()
+                            .filter(|r| !left.contains(r))
+                            .map(|(name, rev)| snap_revision_text(name, rev)),
+                    );
                 }
             }
             Kind::FlatpakUnused { user, refs } => {
@@ -602,17 +616,20 @@ pub fn clean(items: &[Leftover]) -> Result<(), Vec<String>> {
                     );
                     continue;
                 }
-                let out = Command::new("flatpak")
-                    .args(["uninstall", "--unused", "--noninteractive", "-y"])
-                    .arg(if *user { "--user" } else { "--system" })
-                    .env("LC_ALL", "C")
-                    .stdin(Stdio::null())
-                    .output();
-                match out {
-                    Ok(out) if out.status.success() => {}
-                    Ok(out) => errors.push(format!(
+                say("Removing unused Flatpak runtimes");
+                let done = command::change(
+                    Command::new("flatpak")
+                        .args(["uninstall", "--unused", "--noninteractive", "-y"])
+                        .arg(if *user { "--user" } else { "--system" }),
+                    &|_| {},
+                );
+                match done {
+                    Ok((status, _)) if status.success() => {
+                        gone.extend(item.details.iter().map(|(text, _)| text.clone()));
+                    }
+                    Ok((_, text)) => errors.push(format!(
                         "Removing unused Flatpak runtimes failed: {}",
-                        String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("unknown error")
+                        last_line(&text)
                     )),
                     Err(e) => errors.push(format!("Couldn't run flatpak: {e}")),
                 }
@@ -649,48 +666,62 @@ pub fn clean(items: &[Leftover]) -> Result<(), Vec<String>> {
     }
 
     if !purge.is_empty() {
-        let mut cmd = Command::new("pkexec");
-        cmd.args(["/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "/usr/bin/apt-get", "purge", "-y"])
-            .args(&purge)
-            .env("LC_ALL", "C");
-        match cmd.output() {
-            Ok(out) if out.status.success() => {}
-            Ok(out) if out.status.code() == Some(126) => {
-                errors.push("System settings: password prompt closed, so they were kept".into());
+        say("Removing packages");
+        let settings: Vec<String> = removed_with_config();
+        match command::change(remove::apt_as_root(&["purge", "-y"]).args(&purge), &|line| {
+            if let Some(text) = command::progress_line(line) {
+                say(&text);
             }
-            Ok(out) => errors.push(format!(
-                "apt purge failed: {}",
-                String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("unknown error")
-            )),
+        }) {
+            Ok((status, _)) if status.success() => {}
+            Ok((status, _)) if status.code() == Some(126) => {
+                errors.push("Packages: password prompt closed, so they were kept".into());
+            }
+            Ok((_, text)) => errors.push(format!("apt purge failed: {}", last_line(&text))),
             Err(e) => errors.push(format!("Couldn't run apt purge: {e}")),
+        }
+        let debs = scan::dpkg_status();
+        // An empty list means dpkg couldn't be read, not that everything is gone.
+        if !debs.is_empty() {
+            gone.extend(purge.iter().filter(|p| !debs.contains_key(*p)).map(|p| {
+                if settings.contains(p) { format!("System settings of {p}") } else { p.clone() }
+            }));
         }
     }
 
-    if errors.is_empty() { Ok(()) } else { Err(errors) }
+    Cleaned { trashed, gone, errors }
+}
+
+fn last_line(text: &str) -> &str {
+    text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("unknown error")
 }
 
 /// Removes old snap versions with one password prompt: one shell runs `snap remove
 /// --revision` for each pair, which are passed as arguments, never as part of the script.
-fn remove_snap_revisions(revs: &[(String, String)]) -> Result<(), String> {
+fn remove_snap_revisions(revs: &[(String, String)], say: &dyn Fn(&str)) -> Result<(), String> {
     if revs.is_empty() {
         return Ok(());
     }
     const SCRIPT: &str = "status=0; while [ $# -ge 2 ]; do \
         /usr/bin/snap remove --revision=\"$2\" \"$1\" || status=1; shift 2; done; exit $status";
     let mut cmd = Command::new("pkexec");
-    cmd.args(["/bin/sh", "-c", SCRIPT, "sh"]).env("LC_ALL", "C");
+    cmd.args(["/bin/sh", "-c", SCRIPT, "sh"]);
     for (name, rev) in revs {
         cmd.args([name, rev]);
     }
-    match cmd.output() {
-        Ok(out) if out.status.success() => Ok(()),
-        Ok(out) if out.status.code() == Some(126) => {
+    // Snap prints "firefox (revision 9313) removed" for each.
+    match command::change(&mut cmd, &|line| {
+        if let Some(what) = line.strip_suffix(" removed") {
+            say(&format!("Removed {what}"));
+        }
+    }) {
+        Ok((status, _)) if status.success() => Ok(()),
+        Ok((status, _)) if status.code() == Some(126) => {
             Err("Old snap versions: password prompt closed, so they were kept".into())
         }
-        Ok(out) => Err(format!(
-            "Removing old snap versions failed: {}",
-            String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("unknown error")
-        )),
+        Ok((_, text)) => {
+            Err(format!("Removing old snap versions failed: {}", last_line(&text)))
+        }
         Err(e) => Err(format!("Couldn't run snap: {e}")),
     }
 }
@@ -738,6 +769,24 @@ impl InUse {
             };
             self.names.contains(bare)
         }
+    }
+}
+
+/// What to call a cleanup in the history.
+pub fn cleanup_name(items: &[Leftover]) -> String {
+    let mut apps: Vec<&str> = items
+        .iter()
+        // The others are named after their package manager, not an app.
+        .filter(|i| matches!(i.kind, Kind::Path(_) | Kind::AptPurge(_)))
+        .map(|i| i.app.as_str())
+        .collect();
+    apps.sort();
+    apps.dedup();
+    match apps[..] {
+        [] => "Freed space".into(),
+        [app] => format!("Leftovers of {app}"),
+        [a, b] => format!("Leftovers of {a} and {b}"),
+        _ => format!("Leftovers of {} apps", apps.len()),
     }
 }
 
@@ -810,7 +859,7 @@ fn disk_size(path: &Path) -> u64 {
 
 /// Output lines of a command, or None if it couldn't run or failed.
 fn command_lines(program: &str, args: &[&str]) -> Option<HashSet<String>> {
-    let out = Command::new(program).args(args).env("LC_ALL", "C").output().ok()?;
+    let out = command::ask(Command::new(program).args(args)).ok()?;
     out.status.success().then(|| {
         String::from_utf8_lossy(&out.stdout)
             .lines()

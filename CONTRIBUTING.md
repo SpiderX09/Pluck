@@ -16,14 +16,17 @@ See [Build from source](README.md#build-from-source). Then:
 
 ```sh
 cargo test
+sh tests/uninstall-test.sh
 cargo run --release
 ```
 
 `pluck --list` and `pluck --leftovers` print what Pluck finds without changing
 anything, which helps when working on detection.
 
-To try real uninstalls safely, `tests/make-test-deb.sh` builds two harmless packages.
-For anything else, test on apps you don't need, or in a virtual machine.
+`tests/uninstall-test.sh` runs real uninstalls on a private package database, without
+root and without touching your system. If you change how something is removed, add a
+case to `src/system_tests.rs`. To try real uninstalls in the app,
+`tests/make-test-deb.sh` builds two harmless packages. For anything else, test on apps you don't need, or in a virtual machine.
 
 For README screenshots, start Pluck with `PLUCK_SCREENSHOT_DIR` set to a folder. Each
 time a file named `take` appears there, Pluck saves the window at twice its size as
@@ -39,6 +42,8 @@ Pluck removes software, so every change has to keep these true:
 - **Never break the system.** Removals that would take packages the system needs to
   start, log in or boot are refused, not just warned about.
 - **Trash, not delete,** for anything in the home folder.
+- **Never stop a change halfway.** Commands that only look something up have a time
+  limit; commands that install or remove never do.
 - **Unsure means unchecked.** Leftovers that only share a name, and anything removed
   for good, start unchecked.
 - **Nothing runs as root** except the commands that change system software, through
